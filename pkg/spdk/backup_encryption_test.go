@@ -105,7 +105,7 @@ func (s *TestSuite) TestEngineBackupRestoreHelpersPassEncryptionConfig(c *C) {
 	got, restore := captureRestoreConfigs()
 	defer restore()
 
-	e := NewEngine("engine-enc", "vol-enc", "spdk-tcp-blockdev", commonnet.IPFamilyUnspecified, 4096, make(chan interface{}, 1), 250, nil, false)
+	e := NewEngine("engine-enc", "vol-enc", "spdk-tcp-blockdev", commonnet.IPFamilyUnspecified, 4096, make(chan interface{}, 1), 250, nil, false, "")
 	e.restore = &EngineRestore{
 		State: btypes.ProgressStateInProgress,
 	}
