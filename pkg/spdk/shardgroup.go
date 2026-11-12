@@ -124,6 +124,15 @@ type ShardGroup struct {
 type ShardEndpoint struct {
 	Address   string // ip:port
 	SlotIndex uint32
+	// LocalShard is the shard when a shard with this name runs in this SPDK
+	// process. It lets the ShardGroup use the shard's lvol directly instead
+	// of connecting over NVMe-oF. Nil means the shard runs on another node
+	// and is attached over NVMe-oF to Address.
+	//
+	// The Server sets this field at create and replace time from its shard
+	// map, without checking the shard. The field is never persisted; a
+	// ShardGroup recreated on another node resolves it again there.
+	LocalShard *Shard
 }
 
 // GetShardGroupEcBdevName returns the SPDK bdev name for the per-volume bdev_ec.
@@ -1333,13 +1342,20 @@ func (sg *ShardGroup) SnapshotPurge(spdkClient *spdkclient.Client) error {
 	return nil
 }
 
-// ShardReplace hot-swaps the bdev for a FAILED slot. It looks up the slot by
-// shard name (the Shard CR external name <volumeName>-<slotIndex>),
-// NVMe-connects to the new address, and calls bdev_ec_replace_base_bdev. The
-// slot transitions FAILED -> REPLACING and the new bdev immediately starts
-// receiving foreground writes. ShardRebuildStart must follow to populate the
-// pre-failure data.
-func (sg *ShardGroup) ShardReplace(spdkClient *spdkclient.Client, shardName, shardAddress string) (slotState string, err error) {
+// ShardReplace replaces the shard in a FAILED slot with a new shard.
+//
+// The slot moves from FAILED to REPLACING, and the new shard starts
+// receiving writes immediately. It does not yet contain the data written
+// before the failure. Call ShardRebuildStart afterwards to rebuild that data
+// from the remaining shards.
+//
+// Parameters:
+//   - shardName: the Shard CR name, <volumeName>-<slotIndex>. It identifies
+//     the slot.
+//   - newAddress: the NVMe-oF address of the new shard.
+//   - newLocalShard: the new shard if it runs in this SPDK process, otherwise
+//     nil. It is recorded on the slot's endpoint.
+func (sg *ShardGroup) ShardReplace(spdkClient *spdkclient.Client, shardName, newAddress string, newLocalShard *Shard) (slotState string, err error) {
 	sg.Lock()
 	defer sg.Unlock()
 
@@ -1358,10 +1374,10 @@ func (sg *ShardGroup) ShardReplace(spdkClient *spdkclient.Client, shardName, sha
 		sg.log.WithError(err).Warnf("Pre-replace detach of controller %s failed; continuing", controllerName)
 	}
 
-	bdevName, err := connectNVMfBdev(spdkClient, controllerName, shardAddress,
+	bdevName, err := connectNVMfBdev(spdkClient, controllerName, newAddress,
 		ecShardCtrlrLossTimeoutSec, ecShardFastIOFailTimeoutSec, maxRetries, retryInterval)
 	if err != nil {
-		return "", errors.Wrapf(err, "failed to connect replacement shard %s at %s", controllerName, shardAddress)
+		return "", errors.Wrapf(err, "failed to connect replacement shard %s at %s", controllerName, newAddress)
 	}
 
 	resp, err := spdkClient.BdevEcReplaceBaseBdev(sg.EcBdevName, endpoint.SlotIndex, bdevName)
@@ -1369,11 +1385,11 @@ func (sg *ShardGroup) ShardReplace(spdkClient *spdkclient.Client, shardName, sha
 		return "", errors.Wrapf(err, "failed to replace base bdev at slot %d for shardgroup %s", endpoint.SlotIndex, sg.Name)
 	}
 
-	// endpoint is the *ShardEndpoint already in sg.Shards; mutating its Address
-	// updates the map entry in place.
-	endpoint.Address = shardAddress
+	// endpoint points into sg.Shards, so this updates the map entry in place.
+	endpoint.Address = newAddress
+	endpoint.LocalShard = newLocalShard
 
-	sg.log.Infof("Replaced shard %s at slot %d with %s; slot state=%s", shardName, endpoint.SlotIndex, shardAddress, resp.State)
+	sg.log.Infof("Replaced shard %s at slot %d with %s; slot state=%s", shardName, endpoint.SlotIndex, newAddress, resp.State)
 	return string(resp.State), nil
 }
 
