@@ -45,6 +45,10 @@ func newReplicaBackend(name, address string, newServiceClient ServiceClientFacto
 
 func (u *replicaBackend) Name() string { return u.name }
 
+// LocalBdevName returns "". The engine always attaches a replica over
+// NVMe-oF, even when the replica runs in the same SPDK process.
+func (u *replicaBackend) LocalBdevName() string { return "" }
+
 func (u *replicaBackend) Address() string {
 	u.mu.RLock()
 	defer u.mu.RUnlock()

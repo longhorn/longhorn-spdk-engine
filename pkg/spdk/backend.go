@@ -27,6 +27,12 @@ type Backend interface {
 	// Identity (immutable for the life of the backend).
 	Name() string
 	Address() string
+	// LocalBdevName is the lvol alias of the backend's head bdev when the
+	// backend runs in this SPDK process, and "" otherwise. The engine uses a
+	// local lvol directly as a raid1 base bdev instead of attaching it over
+	// NVMe-oF. Set at construction and never changed, so detach undoes
+	// exactly what attach did.
+	LocalBdevName() string
 
 	// Mutable state. The engine reads/writes these directly during its
 	// reconciliation loop (e.g., marking ERR on RPC failure during
