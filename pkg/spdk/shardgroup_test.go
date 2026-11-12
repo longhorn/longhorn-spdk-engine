@@ -3,14 +3,17 @@ package spdk
 import (
 	"context"
 	"fmt"
+	"time"
 
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 	. "gopkg.in/check.v1"
 
+	"github.com/longhorn/go-spdk-helper/pkg/jsonrpc"
 	"github.com/longhorn/types/pkg/generated/spdkrpc"
 
 	commonnet "github.com/longhorn/go-common-libs/net"
+	spdkclient "github.com/longhorn/go-spdk-helper/pkg/spdk/client"
 	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
 
 	"github.com/longhorn/longhorn-spdk-engine/pkg/types"
@@ -298,5 +301,279 @@ func (s *TestSuite) TestShardGroupSnapshotDeleteRejectsNonRunningState(c *C) {
 		c.Assert(err, NotNil)
 		c.Assert(grpcstatus.Code(err), Equals, grpccodes.FailedPrecondition)
 		c.Assert(len(sg.UpdateCh), Equals, 0)
+	}
+}
+
+// newExposedLocalShard returns a Running, exposed shard as Shard.Create leaves
+// it, without contacting SPDK.
+func newExposedLocalShard() *Shard {
+	shard := NewShard("vol-a", 0, "disk-a", "lvs-uuid-a", testCachedSpecSize, commonnet.IPFamilyUnspecified, make(chan interface{}, 1))
+	shard.UUID = "lvol-uuid-a"
+	shard.IP = "10.0.0.1"
+	shard.Port = 20001
+	shard.State = types.InstanceStateRunning
+	shard.IsExposed = true
+	return shard
+}
+
+// mockShardExposeBdev replaces shardStopExposeBdev and shardStartExposeBdev
+// with mocks. The mocks do not call SPDK. They record the NQN they are
+// called with and return stopErr and startErr.
+//
+// Call the returned restore function at the end of the test to put the real
+// functions back.
+func mockShardExposeBdev(stopErr, startErr error) (stopped, started *[]string, restore func()) {
+	origStop, origStart := shardStopExposeBdev, shardStartExposeBdev
+	stopped, started = &[]string{}, &[]string{}
+	shardStopExposeBdev = func(_ *spdkclient.Client, nqn string) error {
+		*stopped = append(*stopped, nqn)
+		return stopErr
+	}
+	shardStartExposeBdev = func(_ *spdkclient.Client, nqn, _, _, _, _ string) error {
+		*started = append(*started, nqn)
+		return startErr
+	}
+	return stopped, started, func() {
+		shardStopExposeBdev, shardStartExposeBdev = origStop, origStart
+	}
+}
+
+// Attaching a local shard stops exposing it over NVMe-oF and returns its lvol
+// alias. Detaching it exposes it again. Repeating either call does not call
+// SPDK a second time.
+//
+// The test passes a nil spdkClient on purpose. If the code took the remote
+// path, the first SPDK call would panic on the nil client.
+func (s *TestSuite) TestLocalShardUnexposedWhileAttached(c *C) {
+	fmt.Println("Testing a local shard is not exposed while it is attached to the ShardGroup")
+
+	stopped, started, restore := mockShardExposeBdev(nil, nil)
+	defer restore()
+
+	sg := NewShardGroup(context.Background(), "vol-a", "vol-a", testCachedSpecSize,
+		2, 1, 64, map[string]*ShardEndpoint{}, commonnet.IPFamilyUnspecified, false, make(chan interface{}, 1))
+	shard := newExposedLocalShard()
+	endpoint := &ShardEndpoint{Address: "10.0.0.1:20001", SlotIndex: 0, LocalShard: shard}
+
+	bdevName, err := sg.attachShardBaseBdev(nil, endpoint, maxRetries)
+	c.Assert(err, IsNil)
+	c.Assert(bdevName, Equals, "disk-a/shard-vol-a-0")
+	c.Assert(shard.IsExposed, Equals, false)
+	c.Assert(shard.State, Equals, types.InstanceState(types.InstanceStateRunning))
+	c.Assert(*stopped, DeepEquals, []string{shard.Nqn})
+
+	// A second attach finds the export already removed and does not ask
+	// SPDK again.
+	_, err = sg.attachShardBaseBdev(nil, endpoint, maxRetries)
+	c.Assert(err, IsNil)
+	c.Assert(*stopped, HasLen, 1)
+
+	c.Assert(sg.detachShardBaseBdev(nil, endpoint), IsNil)
+	c.Assert(shard.IsExposed, Equals, true)
+	c.Assert(*started, DeepEquals, []string{shard.Nqn})
+
+	// A second detach finds the export already restored.
+	c.Assert(sg.detachShardBaseBdev(nil, endpoint), IsNil)
+	c.Assert(*started, HasLen, 1)
+}
+
+// A failed stop or start must leave IsExposed matching what SPDK still has.
+// A failed stop leaves the shard Running and exposed. A failed start moves
+// the shard to Error, because it would otherwise look healthy while
+// unreachable.
+func (s *TestSuite) TestLocalShardExposeFailure(c *C) {
+	fmt.Println("Testing a failed stop or start of a local shard expose")
+
+	stopped, _, restore := mockShardExposeBdev(fmt.Errorf("stop failed"), fmt.Errorf("start failed"))
+	defer restore()
+
+	shard := newExposedLocalShard()
+	_, _, err := shard.StopExposeForLocalAttach(nil, "10.0.0.1:20001")
+	c.Assert(err, NotNil)
+	c.Assert(shard.IsExposed, Equals, true)
+	c.Assert(shard.State, Equals, types.InstanceState(types.InstanceStateRunning))
+
+	shard.IsExposed = false
+	c.Assert(shard.StartExposeAfterLocalDetach(nil), NotNil)
+	c.Assert(shard.IsExposed, Equals, false)
+	c.Assert(shard.State, Equals, types.InstanceState(types.InstanceStateError))
+	c.Assert(shard.ErrorMsg, Not(Equals), "")
+	// The stop is tried twice on failure, and the failed start removes the
+	// subsystem it may have left behind.
+	c.Assert(*stopped, DeepEquals, []string{shard.Nqn, shard.Nqn, shard.Nqn})
+}
+
+// A failed resize moves an exposed shard to Error, because its export is
+// already stopped. A shard that a local ShardGroup uses directly still serves
+// I/O, so it stays Running and Expand can be called again.
+func (s *TestSuite) TestShardExpandFailure(c *C) {
+	fmt.Println("Testing Shard.Expand keeps a directly used shard Running when the resize fails")
+
+	_, _, restore := mockShardExposeBdev(nil, nil)
+	defer restore()
+	origResize := shardLvolResize
+	defer func() { shardLvolResize = origResize }()
+
+	newSize := 2 * testCachedSpecSize
+	for _, exposed := range []bool{true, false} {
+		comment := Commentf("exposed %v", exposed)
+		shard := newExposedLocalShard()
+		shard.IsExposed = exposed
+
+		shardLvolResize = func(_ *spdkclient.Client, _ string, _ uint64) (bool, error) {
+			return false, fmt.Errorf("resize failed")
+		}
+		c.Assert(shard.Expand(nil, newSize), ErrorMatches, ".*resize failed.*", comment)
+		c.Assert(shard.IsExposed, Equals, false, comment)
+		c.Assert(shard.SizeBytes, Equals, testCachedSpecSize, comment)
+		if exposed {
+			c.Assert(shard.State, Equals, types.InstanceState(types.InstanceStateError), comment)
+			continue
+		}
+		c.Assert(shard.State, Equals, types.InstanceState(types.InstanceStateRunning), comment)
+
+		shardLvolResize = func(_ *spdkclient.Client, _ string, _ uint64) (bool, error) { return true, nil }
+		c.Assert(shard.Expand(nil, newSize), IsNil, comment)
+		c.Assert(shard.SizeBytes, Equals, newSize, comment)
+	}
+}
+
+// Only a Running shard at the requested address can be attached locally.
+// Anything else stays exposed and is reported as not attachable with the
+// reason, so the ShardGroup connects over NVMe-oF instead. Only a Running
+// shard gets its export restored: a stopped or failed shard has no port to
+// expose on.
+func (s *TestSuite) TestLocalShardAttachRequiresRunningAtAddress(c *C) {
+	fmt.Println("Testing only a Running local shard at the requested address can be attached directly and exposed again")
+
+	stopped, started, restore := mockShardExposeBdev(nil, nil)
+	defer restore()
+
+	// Same name, but the request points to a replacement on another node.
+	shard := newExposedLocalShard()
+	_, notAttachable, err := shard.StopExposeForLocalAttach(nil, "10.0.0.2:20001")
+	c.Assert(err, IsNil)
+	c.Assert(notAttachable, Matches, ".*10.0.0.2:20001.*10.0.0.1:20001.*")
+	c.Assert(shard.IsExposed, Equals, true)
+
+	for _, state := range []types.InstanceState{
+		types.InstanceStatePending,
+		types.InstanceStateStopped,
+		types.InstanceStateError,
+		types.InstanceStateTerminating,
+	} {
+		shard := newExposedLocalShard()
+		shard.State = state
+
+		_, notAttachable, err := shard.StopExposeForLocalAttach(nil, "10.0.0.1:20001")
+		c.Assert(err, IsNil, Commentf("state %v", state))
+		c.Assert(notAttachable, Matches, ".*not running.*", Commentf("state %v", state))
+		c.Assert(shard.IsExposed, Equals, true, Commentf("state %v", state))
+
+		shard.IsExposed = false
+		c.Assert(shard.StartExposeAfterLocalDetach(nil), IsNil, Commentf("state %v", state))
+		c.Assert(shard.IsExposed, Equals, false, Commentf("state %v", state))
+	}
+	c.Assert(*stopped, HasLen, 0)
+	c.Assert(*started, HasLen, 0)
+}
+
+// A local shard that cannot be attached directly is attached over NVMe-oF
+// to the endpoint address, and the endpoint forgets the local shard. From
+// then on detach and force-fail treat the slot as a remote slot. The shard
+// itself is left exposed.
+func (s *TestSuite) TestLocalShardAttachFallsBackToNVMeOF(c *C) {
+	fmt.Println("Testing a local shard that cannot be attached directly is attached over NVMe-oF")
+
+	stopped, _, restore := mockShardExposeBdev(nil, nil)
+	defer restore()
+
+	type connectCall struct{ controllerName, address string }
+	connects := []connectCall{}
+	origConnect := shardGroupConnectNVMfBdev
+	shardGroupConnectNVMfBdev = func(_ *spdkclient.Client, controllerName, address string, _, _ int, _ int, _ time.Duration) (string, error) {
+		connects = append(connects, connectCall{controllerName, address})
+		return controllerName + "n1", nil
+	}
+	defer func() { shardGroupConnectNVMfBdev = origConnect }()
+
+	sg := NewShardGroup(context.Background(), "vol-a", "vol-a", testCachedSpecSize,
+		2, 1, 64, map[string]*ShardEndpoint{}, commonnet.IPFamilyUnspecified, false, make(chan interface{}, 1))
+
+	shard := newExposedLocalShard()
+	shard.State = types.InstanceStateStopped
+	endpoint := &ShardEndpoint{Address: "10.0.0.1:20001", SlotIndex: 0, LocalShard: shard}
+
+	bdevName, err := sg.attachShardBaseBdev(nil, endpoint, maxRetries)
+	c.Assert(err, IsNil)
+	c.Assert(bdevName, Equals, GetShardLvolName("vol-a", 0)+"n1")
+	c.Assert(connects, DeepEquals, []connectCall{{GetShardLvolName("vol-a", 0), "10.0.0.1:20001"}})
+	c.Assert(endpoint.LocalShard, IsNil)
+	c.Assert(shard.IsExposed, Equals, true)
+	c.Assert(*stopped, HasLen, 0)
+}
+
+// A stop of the export can fail part way, after the listener is gone. The
+// attach calls it once more, so a transient failure does not leave the shard
+// exposed in name only, and the local attach still goes ahead.
+func (s *TestSuite) TestLocalShardAttachRetriesStopExpose(c *C) {
+	fmt.Println("Testing a local shard attach retries a failed stop of the export once")
+
+	origStop := shardStopExposeBdev
+	stops := 0
+	shardStopExposeBdev = func(_ *spdkclient.Client, _ string) error {
+		stops++
+		if stops == 1 {
+			return fmt.Errorf("stop failed part way")
+		}
+		return nil
+	}
+	defer func() { shardStopExposeBdev = origStop }()
+
+	sg := NewShardGroup(context.Background(), "vol-a", "vol-a", testCachedSpecSize,
+		2, 1, 64, map[string]*ShardEndpoint{}, commonnet.IPFamilyUnspecified, false, make(chan interface{}, 1))
+	shard := newExposedLocalShard()
+	endpoint := &ShardEndpoint{Address: "10.0.0.1:20001", SlotIndex: 0, LocalShard: shard}
+
+	bdevName, err := sg.attachShardBaseBdev(nil, endpoint, maxRetries)
+	c.Assert(err, IsNil)
+	c.Assert(bdevName, Equals, shard.Alias)
+	c.Assert(stops, Equals, 2)
+	c.Assert(shard.IsExposed, Equals, false)
+	c.Assert(endpoint.LocalShard, Equals, shard)
+}
+
+// newRunningShardGroupWithSlot returns a Running ShardGroup whose only shard,
+// vol-a-0, sits at slot 0 and uses endpoint.
+func newRunningShardGroupWithSlot(endpoint *ShardEndpoint) *ShardGroup {
+	sg := NewShardGroup(context.Background(), "vol-a", "vol-a", testCachedSpecSize,
+		2, 1, 64, map[string]*ShardEndpoint{"vol-a-0": endpoint}, commonnet.IPFamilyUnspecified, false, make(chan interface{}, 1))
+	sg.State = types.InstanceStateRunning
+	return sg
+}
+
+// After a failed Create, the local shards are exposed again only when SPDK
+// confirms that the EC bdev does not exist. A bdev that exists, or a query
+// that gives no answer, keeps them unexposed, because a lost BdevEcCreate
+// response can leave the bdev holding their lvols.
+func (s *TestSuite) TestEcBdevMayExistAfterFailedCreate(c *C) {
+	fmt.Println("Testing ecBdevMayExistNoLock decides whether a failed Create may expose the local shards again")
+
+	noSuchDevice := jsonrpc.JSONClientError{ErrorDetail: &jsonrpc.ResponseError{Code: jsonrpc.RespErrorCodeNoSuchDevice}}
+	for name, tc := range map[string]struct {
+		bdevs    []spdktypes.BdevEcInfo
+		err      error
+		mayExist bool
+	}{
+		"no such device": {err: noSuchDevice, mayExist: false},
+		"empty list":     {bdevs: []spdktypes.BdevEcInfo{}, mayExist: false},
+		"bdev exists":    {bdevs: []spdktypes.BdevEcInfo{{}}, mayExist: true},
+		"query failed":   {err: fmt.Errorf("rpc failed"), mayExist: true},
+	} {
+		orig := shardGroupGetEcBdevs
+		shardGroupGetEcBdevs = func(_ *spdkclient.Client, _ string) ([]spdktypes.BdevEcInfo, error) { return tc.bdevs, tc.err }
+		sg := newRunningShardGroupWithSlot(&ShardEndpoint{Address: "10.0.0.2:20001", SlotIndex: 0})
+		c.Assert(sg.ecBdevMayExistNoLock(nil), Equals, tc.mayExist, Commentf("case %s", name))
+		shardGroupGetEcBdevs = orig
 	}
 }
