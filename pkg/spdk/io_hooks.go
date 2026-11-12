@@ -69,7 +69,21 @@ var (
 	}
 
 	shardGroupConnectNVMfBdev = connectNVMfBdev
-	shardGroupGetEcBdevs      = func(cli *spdkclient.Client, name string) ([]spdktypes.BdevEcInfo, error) {
+	shardGroupStartExposeBdev = func(cli *spdkclient.Client, nqn, bdevUUID, nguid, ip, port string) error {
+		return cli.StartExposeBdev(nqn, bdevUUID, nguid, ip, port, helpertypes.InternalHostNQN)
+	}
+	shardGroupStopExposeBdev           = func(cli *spdkclient.Client, nqn string) error { return cli.StopExposeBdev(nqn) }
+	shardGroupGetNvmfSubsystemMap      = GetNvmfSubsystemMap
+	shardGroupGetBdevLvolMapWithFilter = GetBdevLvolMapWithFilter
+	shardGroupLvolDelete               = func(cli *spdkclient.Client, name string) error {
+		_, err := cli.BdevLvolDelete(name)
+		return err
+	}
+	shardGroupLvolClone = func(cli *spdkclient.Client, snapshotAlias, cloneName string) (string, error) {
+		return cli.BdevLvolClone(snapshotAlias, cloneName)
+	}
+
+	shardGroupGetEcBdevs = func(cli *spdkclient.Client, name string) ([]spdktypes.BdevEcInfo, error) {
 		return cli.BdevEcGetBdevs(name)
 	}
 	shardGroupFailEcBaseBdev = func(cli *spdkclient.Client, name string, slot uint32) error {
@@ -102,6 +116,9 @@ var (
 
 	engineBdevRaidCreate = func(cli *spdkclient.Client, name string, baseBdevs []string, uuid string, opts spdktypes.BdevRaidCreateOptions) (bool, error) {
 		return cli.BdevRaidCreateWithOptions(name, spdktypes.BdevRaidLevel1, 0, baseBdevs, uuid, opts)
+	}
+	engineBdevRaidDelete = func(cli *spdkclient.Client, name string) (bool, error) {
+		return cli.BdevRaidDelete(name)
 	}
 	expansionReplicaExpand = func(cli *lhclient.SPDKClient, name string, size uint64) error {
 		return cli.ReplicaExpand(name, size)

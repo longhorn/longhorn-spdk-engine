@@ -964,3 +964,523 @@ func (s *TestSuite) TestShardReplaceReleasesReplacementWhenSlotReadFails(c *C) {
 	c.Assert(sg.Shards["vol-a-0"].LocalShard, IsNil)
 	c.Assert(sg.Shards["vol-a-0"].Address, Equals, "10.0.0.2:20001")
 }
+
+// newExposedLocalShardGroup returns a Running ShardGroup with an exposed head
+// lvol, as ShardGroup.Create leaves it, without contacting SPDK.
+func newExposedLocalShardGroup() *ShardGroup {
+	sg := NewShardGroup(context.Background(), "vol-a", "vol-a", testCachedSpecSize,
+		2, 1, 64, map[string]*ShardEndpoint{}, commonnet.IPFamilyUnspecified, false, make(chan interface{}, 1))
+	sg.HeadLvolUUID = "head-uuid-a"
+	sg.IP = "10.0.0.1"
+	sg.Port = 20002
+	sg.State = types.InstanceStateRunning
+	sg.IsExposed = true
+	return sg
+}
+
+// mockShardGroupExposeBdev replaces shardGroupStopExposeBdev and
+// shardGroupStartExposeBdev with mocks. The mocks do not call SPDK. They
+// record the NQN they are called with and return stopErr and startErr.
+//
+// Call the returned restore function at the end of the test to put the real
+// functions back.
+func mockShardGroupExposeBdev(stopErr, startErr error) (stopped, started *[]string, restore func()) {
+	origStop, origStart := shardGroupStopExposeBdev, shardGroupStartExposeBdev
+	stopped, started = &[]string{}, &[]string{}
+	shardGroupStopExposeBdev = func(_ *spdkclient.Client, nqn string) error {
+		*stopped = append(*stopped, nqn)
+		return stopErr
+	}
+	shardGroupStartExposeBdev = func(_ *spdkclient.Client, nqn, _, _, _, _ string) error {
+		*started = append(*started, nqn)
+		return startErr
+	}
+	return stopped, started, func() {
+		shardGroupStopExposeBdev, shardGroupStartExposeBdev = origStop, origStart
+	}
+}
+
+// Attaching a local engine stops exposing the head lvol and returns its
+// alias. The ShardGroup stays Running and keeps its port and NQN, because the
+// manager needs them to start the engine. Detaching the engine exposes the
+// head lvol again. Repeating either call does not call SPDK a second time.
+func (s *TestSuite) TestLocalHeadLvolUnexposedWhileEngineAttached(c *C) {
+	fmt.Println("Testing a local head lvol is not exposed while an engine uses it directly")
+
+	stopped, started, restore := mockShardGroupExposeBdev(nil, nil)
+	defer restore()
+
+	sg := newExposedLocalShardGroup()
+	nqn, port := sg.Nqn, sg.Port
+
+	headAlias, notAttachable, err := sg.StopExposeForLocalAttach(nil, "10.0.0.1:20002")
+	c.Assert(err, IsNil)
+	c.Assert(notAttachable, Equals, "")
+	c.Assert(headAlias, Not(Equals), "")
+	c.Assert(headAlias, Equals, sg.HeadAlias)
+	c.Assert(sg.IsExposed, Equals, false)
+	c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateRunning))
+	c.Assert(sg.Nqn, Equals, nqn)
+	c.Assert(sg.Port, Equals, port)
+	c.Assert(*stopped, DeepEquals, []string{nqn})
+
+	_, _, err = sg.StopExposeForLocalAttach(nil, "10.0.0.1:20002")
+	c.Assert(err, IsNil)
+	c.Assert(*stopped, HasLen, 1)
+
+	c.Assert(sg.StartExposeAfterLocalDetach(nil), IsNil)
+	c.Assert(sg.IsExposed, Equals, true)
+	c.Assert(*started, DeepEquals, []string{nqn})
+
+	c.Assert(sg.StartExposeAfterLocalDetach(nil), IsNil)
+	c.Assert(*started, HasLen, 1)
+}
+
+// A failed stop leaves the head lvol exposed. A failed start leaves the
+// ShardGroup Running and unexposed, and removes the subsystem that the failed
+// expose may have left behind. The ShardGroup must not move to Error, because
+// the manager never recreates a ShardGroup in Error.
+func (s *TestSuite) TestLocalHeadLvolExposeFailure(c *C) {
+	fmt.Println("Testing a failed stop or start of a local head lvol expose")
+
+	_, _, restore := mockShardGroupExposeBdev(fmt.Errorf("stop failed"), nil)
+	sg := newExposedLocalShardGroup()
+	_, _, err := sg.StopExposeForLocalAttach(nil, "10.0.0.1:20002")
+	restore()
+	c.Assert(err, NotNil)
+	c.Assert(sg.IsExposed, Equals, true)
+	c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateRunning))
+
+	stopped, _, restore := mockShardGroupExposeBdev(nil, fmt.Errorf("start failed"))
+	defer restore()
+	sg.IsExposed = false
+	c.Assert(sg.StartExposeAfterLocalDetach(nil), NotNil)
+	c.Assert(sg.IsExposed, Equals, false)
+	c.Assert(sg.exposePending, Equals, true)
+	c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateRunning))
+	c.Assert(*stopped, DeepEquals, []string{sg.Nqn})
+}
+
+// A stop of the export can fail part way, after the listener is gone. The
+// attach calls it once more, so a transient failure does not leave the head
+// lvol exposed in name only, and the engine can still take it directly.
+func (s *TestSuite) TestLocalHeadLvolAttachRetriesStopExpose(c *C) {
+	fmt.Println("Testing a local head lvol attach retries a failed stop of the export once")
+
+	origStop := shardGroupStopExposeBdev
+	stops := 0
+	shardGroupStopExposeBdev = func(_ *spdkclient.Client, _ string) error {
+		stops++
+		if stops == 1 {
+			return fmt.Errorf("stop failed part way")
+		}
+		return nil
+	}
+	defer func() { shardGroupStopExposeBdev = origStop }()
+
+	sg := newExposedLocalShardGroup()
+	headAlias, notAttachable, err := sg.StopExposeForLocalAttach(nil, "10.0.0.1:20002")
+	c.Assert(err, IsNil)
+	c.Assert(notAttachable, Equals, "")
+	c.Assert(headAlias, Equals, sg.HeadAlias)
+	c.Assert(stops, Equals, 2)
+	c.Assert(sg.IsExposed, Equals, false)
+}
+
+// mockShardGroupSyncSPDK replaces the SPDK reads Sync makes. The subsystem
+// map lists the ShardGroup's subsystem at its port when exposed is true, and
+// the lvol map holds only the head lvol. Call the returned restore function
+// at the end of the test to put the real functions back.
+func mockShardGroupSyncSPDK(sg *ShardGroup, exposed *bool) (restore func()) {
+	origSubsystems, origLvols := shardGroupGetNvmfSubsystemMap, shardGroupGetBdevLvolMapWithFilter
+	shardGroupGetNvmfSubsystemMap = func(_ *spdkclient.Client) (map[string]*spdktypes.NvmfSubsystem, error) {
+		if !*exposed {
+			return map[string]*spdktypes.NvmfSubsystem{}, nil
+		}
+		return map[string]*spdktypes.NvmfSubsystem{sg.Nqn: {
+			Nqn:             sg.Nqn,
+			ListenAddresses: []spdktypes.NvmfSubsystemListenAddress{{Trtype: spdktypes.NvmeTransportTypeTCP, Traddr: sg.IP, Trsvcid: fmt.Sprintf("%d", sg.Port)}},
+		}}, nil
+	}
+	shardGroupGetBdevLvolMapWithFilter = func(_ *spdkclient.Client, _ func(*spdktypes.BdevInfo) bool) (map[string]*spdktypes.BdevInfo, error) {
+		return map[string]*spdktypes.BdevInfo{sg.HeadLvolName: {
+			BdevInfoBasic:  spdktypes.BdevInfoBasic{Name: sg.HeadLvolUUID, Aliases: []string{sg.HeadAlias}, BlockSize: 512, NumBlocks: sg.SpecSize / 512},
+			DriverSpecific: &spdktypes.BdevDriverSpecific{Lvol: &spdktypes.BdevDriverSpecificLvol{LvolStoreUUID: sg.LvsUUID}},
+		}}, nil
+	}
+	return func() { shardGroupGetNvmfSubsystemMap, shardGroupGetBdevLvolMapWithFilter = origSubsystems, origLvols }
+}
+
+// When both attempts to stop the export fail, the listener may or may not be
+// gone. Sync exposes the head lvol again if it is gone, and leaves the export
+// alone if it is still there, because an engine may be connected through it.
+// In neither case does the ShardGroup move to Error.
+func (s *TestSuite) TestSyncRepairsExportAfterFailedLocalAttach(c *C) {
+	fmt.Println("Testing Sync repairs the head lvol export after both attempts to stop it failed")
+
+	for _, listenerGone := range []bool{true, false} {
+		comment := Commentf("listenerGone %v", listenerGone)
+		sg := newExposedLocalShardGroup()
+		sg.ClusterSize = 4 << 20
+		exposed := !listenerGone
+		restoreSync := mockShardGroupSyncSPDK(sg, &exposed)
+
+		stopped, _, restore := mockShardGroupExposeBdev(fmt.Errorf("stop failed"), nil)
+		_, _, err := sg.StopExposeForLocalAttach(nil, "10.0.0.1:20002")
+		restore()
+		c.Assert(err, NotNil, comment)
+		c.Assert(*stopped, HasLen, 2, comment)
+		c.Assert(sg.IsExposed, Equals, true, comment)
+		c.Assert(sg.exposePending, Equals, true, comment)
+
+		_, started, restore := mockShardGroupExposeBdev(nil, nil)
+		c.Assert(sg.Sync(nil), IsNil, comment)
+		c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateRunning), comment)
+		c.Assert(sg.IsExposed, Equals, !listenerGone, comment)
+		c.Assert(sg.exposePending, Equals, listenerGone, comment)
+
+		exposed = true
+		c.Assert(sg.Sync(nil), IsNil, comment)
+		restore()
+		restoreSync()
+		c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateRunning), comment)
+		c.Assert(sg.IsExposed, Equals, true, comment)
+		c.Assert(sg.exposePending, Equals, false, comment)
+		if listenerGone {
+			c.Assert(*started, DeepEquals, []string{sg.Nqn}, comment)
+		} else {
+			c.Assert(*started, HasLen, 0, comment)
+		}
+	}
+}
+
+// Without a failed stop before it, a missing listener is a real mismatch and
+// still moves the ShardGroup to Error.
+func (s *TestSuite) TestSyncFailsOnUnexpectedMissingExport(c *C) {
+	fmt.Println("Testing Sync moves a ShardGroup with an unexpectedly missing export to Error")
+
+	sg := newExposedLocalShardGroup()
+	exposed := false
+	defer mockShardGroupSyncSPDK(sg, &exposed)()
+	c.Assert(sg.Sync(nil), NotNil)
+	c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateError))
+}
+
+// While an expose is pending, a half-removed export can still hold the head
+// lvol. A local attach stops it first, even though the head lvol is recorded
+// as unexposed.
+func (s *TestSuite) TestLocalHeadLvolAttachStopsHalfRemovedExport(c *C) {
+	fmt.Println("Testing a local head lvol attach stops the export while an expose is pending")
+
+	stopped, _, restore := mockShardGroupExposeBdev(nil, nil)
+	defer restore()
+	sg := newExposedLocalShardGroup()
+	sg.IsExposed = false
+	sg.exposePending = true
+
+	headAlias, notAttachable, err := sg.StopExposeForLocalAttach(nil, "10.0.0.1:20002")
+	c.Assert(err, IsNil)
+	c.Assert(notAttachable, Equals, "")
+	c.Assert(headAlias, Equals, sg.HeadAlias)
+	c.Assert(*stopped, DeepEquals, []string{sg.Nqn})
+	c.Assert(sg.IsExposed, Equals, false)
+	c.Assert(sg.exposePending, Equals, false)
+}
+
+// An expose whose reply was lost can leave a listener behind while the head
+// lvol is recorded as unexposed. While the expose is pending, Sync keeps
+// retrying instead of moving the ShardGroup to Error.
+func (s *TestSuite) TestSyncToleratesLeftoverListenerWhileExposePending(c *C) {
+	fmt.Println("Testing Sync keeps the ShardGroup Running when a pending expose left a listener behind")
+
+	sg := newExposedLocalShardGroup()
+	sg.ClusterSize = 4 << 20
+	sg.IsExposed = false
+	sg.exposePending = true
+	exposed := true
+	defer mockShardGroupSyncSPDK(sg, &exposed)()
+
+	_, _, restore := mockShardGroupExposeBdev(fmt.Errorf("stop failed"), fmt.Errorf("start failed"))
+	c.Assert(sg.Sync(nil), IsNil)
+	restore()
+	c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateRunning))
+	c.Assert(sg.exposePending, Equals, true)
+
+	// Without a pending expose, the same listener is a real mismatch.
+	sg.exposePending = false
+	c.Assert(sg.Sync(nil), NotNil)
+	c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateError))
+}
+
+// Delete stops the export while an expose is pending, even though the head
+// lvol is recorded as unexposed. The mocked stop fails, so Delete returns
+// before it calls SPDK.
+func (s *TestSuite) TestDeleteStopsHalfRemovedExport(c *C) {
+	fmt.Println("Testing ShardGroup.Delete stops the export while an expose is pending")
+
+	stopped, _, restore := mockShardGroupExposeBdev(fmt.Errorf("stop failed"), nil)
+	defer restore()
+	sg := newExposedLocalShardGroup()
+	sg.IsExposed = false
+	sg.exposePending = true
+	c.Assert(sg.Delete(nil, false, nil), ErrorMatches, ".*stop failed.*")
+	c.Assert(*stopped, DeepEquals, []string{sg.Nqn})
+	c.Assert(sg.exposePending, Equals, true)
+}
+
+// A head lvol whose expose failed after a local engine released it is
+// exposed again by Sync. Until that succeeds, the ShardGroup stays Running
+// and unexposed and Sync reports no error. A local engine that takes the
+// head lvol in the meantime cancels the retry.
+func (s *TestSuite) TestSyncRetriesExposeAfterFailedLocalDetach(c *C) {
+	fmt.Println("Testing Sync exposes the head lvol again after a failed expose on local detach")
+
+	sg := newExposedLocalShardGroup()
+	sg.ClusterSize = 4 << 20
+	sg.IsExposed = false
+	sg.exposePending = true
+	exposed := false
+	restoreSync := mockShardGroupSyncSPDK(sg, &exposed)
+	defer restoreSync()
+
+	// The expose keeps failing: Sync leaves the ShardGroup Running and
+	// unexposed, and keeps the retry pending.
+	_, started, restore := mockShardGroupExposeBdev(nil, fmt.Errorf("start failed"))
+	c.Assert(sg.Sync(nil), IsNil)
+	c.Assert(*started, DeepEquals, []string{sg.Nqn})
+	c.Assert(sg.IsExposed, Equals, false)
+	c.Assert(sg.exposePending, Equals, true)
+	c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateRunning))
+	restore()
+
+	// The expose succeeds: the head lvol is exposed and the retry is done.
+	_, started, restore = mockShardGroupExposeBdev(nil, nil)
+	exposed = true
+	c.Assert(sg.Sync(nil), IsNil)
+	c.Assert(*started, DeepEquals, []string{sg.Nqn})
+	c.Assert(sg.IsExposed, Equals, true)
+	c.Assert(sg.exposePending, Equals, false)
+	c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateRunning))
+	restore()
+
+	// A local engine takes the head lvol before Sync runs: nothing is owed.
+	sg.exposePending = true
+	_, started, restore = mockShardGroupExposeBdev(nil, nil)
+	defer restore()
+	_, notAttachable, err := sg.StopExposeForLocalAttach(nil, "10.0.0.1:20002")
+	exposed = false
+	c.Assert(err, IsNil)
+	c.Assert(notAttachable, Equals, "")
+	c.Assert(sg.exposePending, Equals, false)
+	c.Assert(sg.Sync(nil), IsNil)
+	c.Assert(sg.IsExposed, Equals, false)
+	c.Assert(*started, HasLen, 0)
+}
+
+// fakeRevertSPDK stands in for SPDK in SnapshotRevert and Sync tests. The
+// lvstore holds one snapshot, snap-1, and the head lvol while headUUID is set.
+type fakeRevertSPDK struct {
+	headUUID    string
+	exposedUUID string // head lvol behind the export, "" while not exposed
+	expose      int    // number of expose calls
+
+	deleteErr, cloneErr, exposeErr error
+}
+
+// install replaces the SPDK calls SnapshotRevert and Sync make with f. Call
+// the returned restore function at the end of the test to put the real
+// functions back.
+func (f *fakeRevertSPDK) install(sg *ShardGroup) (restore func()) {
+	exposed := false
+	restoreSync := mockShardGroupSyncSPDK(sg, &exposed)
+	_, _, restoreExpose := mockShardGroupExposeBdev(nil, nil)
+	origDelete, origClone := shardGroupLvolDelete, shardGroupLvolClone
+
+	shardGroupGetNvmfSubsystemMap = func(_ *spdkclient.Client) (map[string]*spdktypes.NvmfSubsystem, error) {
+		if f.exposedUUID == "" {
+			return map[string]*spdktypes.NvmfSubsystem{}, nil
+		}
+		return map[string]*spdktypes.NvmfSubsystem{sg.Nqn: {ListenAddresses: []spdktypes.NvmfSubsystemListenAddress{
+			{Trtype: spdktypes.NvmeTransportTypeTCP, Trsvcid: fmt.Sprintf("%d", sg.Port)},
+		}}}, nil
+	}
+	shardGroupGetBdevLvolMapWithFilter = func(_ *spdkclient.Client, _ func(*spdktypes.BdevInfo) bool) (map[string]*spdktypes.BdevInfo, error) {
+		lvols := map[string]*spdktypes.BdevInfo{
+			"snap-1": {DriverSpecific: &spdktypes.BdevDriverSpecific{Lvol: &spdktypes.BdevDriverSpecificLvol{Snapshot: true}}},
+		}
+		if f.headUUID != "" {
+			lvols[sg.HeadLvolName] = &spdktypes.BdevInfo{DriverSpecific: &spdktypes.BdevDriverSpecific{Lvol: &spdktypes.BdevDriverSpecificLvol{}}}
+		}
+		return lvols, nil
+	}
+	shardGroupStopExposeBdev = func(_ *spdkclient.Client, _ string) error {
+		f.exposedUUID = ""
+		return nil
+	}
+	shardGroupStartExposeBdev = func(_ *spdkclient.Client, _, bdevUUID, _, _, _ string) error {
+		f.expose++
+		if f.exposeErr != nil {
+			return f.exposeErr
+		}
+		f.exposedUUID = bdevUUID
+		return nil
+	}
+	shardGroupLvolDelete = func(_ *spdkclient.Client, _ string) error {
+		if f.deleteErr != nil {
+			return f.deleteErr
+		}
+		f.headUUID = ""
+		return nil
+	}
+	shardGroupLvolClone = func(_ *spdkclient.Client, _, _ string) (string, error) {
+		if f.cloneErr != nil {
+			return "", f.cloneErr
+		}
+		f.headUUID = "head-uuid-b"
+		return f.headUUID, nil
+	}
+	return func() {
+		shardGroupLvolDelete, shardGroupLvolClone = origDelete, origClone
+		restoreExpose()
+		restoreSync()
+	}
+}
+
+// newRevertShardGroup returns a Running ShardGroup for SnapshotRevert tests.
+func newRevertShardGroup() *ShardGroup {
+	sg := newExposedLocalShardGroup()
+	sg.ClusterSize = 4 << 20
+	sg.UpdateCh = make(chan interface{}, 10)
+	return sg
+}
+
+// SnapshotRevert exposes the new head lvol only if the old one was exposed.
+func (s *TestSuite) TestSnapshotRevertKeepsExposure(c *C) {
+	fmt.Println("Testing ShardGroup.SnapshotRevert exposes the new head lvol only if the old one was exposed")
+
+	for _, exposed := range []bool{true, false} {
+		comment := Commentf("exposed %v", exposed)
+		sg := newRevertShardGroup()
+		sg.IsExposed = exposed
+		f := &fakeRevertSPDK{headUUID: sg.HeadLvolUUID}
+		if exposed {
+			f.exposedUUID = sg.HeadLvolUUID
+		}
+		restore := f.install(sg)
+		err := sg.SnapshotRevert(nil, "snap-1")
+		restore()
+
+		c.Assert(err, IsNil, comment)
+		c.Assert(sg.HeadLvolUUID, Equals, "head-uuid-b", comment)
+		c.Assert(sg.IsExposed, Equals, exposed, comment)
+		c.Assert(sg.exposePending, Equals, false, comment)
+		if exposed {
+			c.Assert(f.exposedUUID, Equals, "head-uuid-b", comment)
+		} else {
+			c.Assert(f.expose, Equals, 0, comment)
+		}
+	}
+}
+
+// When the new head lvol cannot be exposed after a revert, the ShardGroup
+// stays Running and Sync exposes the new head lvol.
+func (s *TestSuite) TestSyncExposesHeadAfterRevertFailedToExpose(c *C) {
+	fmt.Println("Testing Sync exposes the new head lvol after a revert failed to expose it")
+
+	sg := newRevertShardGroup()
+	f := &fakeRevertSPDK{headUUID: sg.HeadLvolUUID, exposedUUID: sg.HeadLvolUUID, exposeErr: fmt.Errorf("expose failed")}
+	defer f.install(sg)()
+
+	c.Assert(sg.SnapshotRevert(nil, "snap-1"), ErrorMatches, ".*expose failed.*")
+	c.Assert(sg.Sync(nil), IsNil)
+	c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateRunning))
+
+	f.exposeErr = nil
+	c.Assert(sg.Sync(nil), IsNil)
+	c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateRunning))
+	c.Assert(sg.IsExposed, Equals, true)
+	c.Assert(f.exposedUUID, Equals, "head-uuid-b")
+}
+
+// When the old head lvol cannot be deleted, the revert can be called again,
+// and the second call exposes the new head lvol.
+func (s *TestSuite) TestSnapshotRevertCanBeRetried(c *C) {
+	fmt.Println("Testing ShardGroup.SnapshotRevert can be retried after it failed to delete the head lvol")
+
+	// syncBetween: Sync runs between the two calls and exposes the old head.
+	for _, syncBetween := range []bool{true, false} {
+		comment := Commentf("syncBetween %v", syncBetween)
+		sg := newRevertShardGroup()
+		f := &fakeRevertSPDK{headUUID: sg.HeadLvolUUID, exposedUUID: sg.HeadLvolUUID, deleteErr: fmt.Errorf("delete failed")}
+		restore := f.install(sg)
+
+		firstErr := sg.SnapshotRevert(nil, "snap-1")
+		if syncBetween {
+			c.Check(sg.Sync(nil), IsNil, comment)
+			c.Check(f.exposedUUID, Equals, "head-uuid-a", comment)
+		}
+		f.deleteErr = nil
+		secondErr := sg.SnapshotRevert(nil, "snap-1")
+		restore()
+
+		c.Assert(firstErr, ErrorMatches, ".*delete failed.*", comment)
+		c.Assert(secondErr, IsNil, comment)
+		c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateRunning), comment)
+		c.Assert(sg.IsExposed, Equals, true, comment)
+		c.Assert(f.exposedUUID, Equals, "head-uuid-b", comment)
+	}
+}
+
+// After a failed clone there is no head lvol. Sync does not try to expose
+// one, and the ShardGroup stays Running.
+func (s *TestSuite) TestSyncSkipsExposeWithoutHeadLvol(c *C) {
+	fmt.Println("Testing Sync does not expose a head lvol that a failed revert left missing")
+
+	sg := newRevertShardGroup()
+	f := &fakeRevertSPDK{headUUID: sg.HeadLvolUUID, exposedUUID: sg.HeadLvolUUID, cloneErr: fmt.Errorf("clone failed")}
+	defer f.install(sg)()
+
+	c.Assert(sg.SnapshotRevert(nil, "snap-1"), ErrorMatches, ".*clone failed.*")
+	c.Assert(sg.Sync(nil), ErrorMatches, ".*failed to find head lvol.*")
+	c.Assert(sg.State, Equals, types.InstanceState(types.InstanceStateRunning))
+	c.Assert(f.expose, Equals, 0)
+}
+
+// Only a Running ShardGroup at the requested address can be attached
+// locally. Anything else stays exposed and is reported as not attachable
+// with the reason, so the engine connects over NVMe-oF instead. Only a
+// Running ShardGroup gets its head lvol exposed again.
+func (s *TestSuite) TestLocalHeadLvolAttachRequiresRunningAtAddress(c *C) {
+	fmt.Println("Testing only a Running ShardGroup at the requested address can be attached directly and exposed again")
+
+	stopped, started, restore := mockShardGroupExposeBdev(nil, nil)
+	defer restore()
+
+	// Same name, but the request points to a ShardGroup on another node.
+	sg := newExposedLocalShardGroup()
+	_, notAttachable, err := sg.StopExposeForLocalAttach(nil, "10.0.0.2:20002")
+	c.Assert(err, IsNil)
+	c.Assert(notAttachable, Matches, ".*10.0.0.2:20002.*10.0.0.1:20002.*")
+	c.Assert(sg.IsExposed, Equals, true)
+
+	for _, state := range []types.InstanceState{
+		types.InstanceStatePending,
+		types.InstanceStateStopped,
+		types.InstanceStateError,
+		types.InstanceStateTerminating,
+	} {
+		sg := newExposedLocalShardGroup()
+		sg.State = state
+
+		_, notAttachable, err := sg.StopExposeForLocalAttach(nil, "10.0.0.1:20002")
+		c.Assert(err, IsNil, Commentf("state %v", state))
+		c.Assert(notAttachable, Matches, ".*not running.*", Commentf("state %v", state))
+		c.Assert(sg.IsExposed, Equals, true, Commentf("state %v", state))
+
+		sg.IsExposed = false
+		c.Assert(sg.StartExposeAfterLocalDetach(nil), IsNil)
+		c.Assert(sg.IsExposed, Equals, false)
+	}
+	c.Assert(*stopped, HasLen, 0)
+	c.Assert(*started, HasLen, 0)
+}

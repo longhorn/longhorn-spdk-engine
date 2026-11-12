@@ -3,6 +3,7 @@ package spdk
 import (
 	"context"
 	"fmt"
+	"net"
 	"strconv"
 	"sync"
 	"time"
@@ -104,7 +105,8 @@ func (sg *ShardGroup) detachShardBaseBdev(spdkClient *spdkclient.Client, endpoin
 //     NVMe-oF connection to each other shard.
 //   - A bdev_ec on top of those shard bdevs.
 //   - A per-volume lvstore on top of bdev_ec.
-//   - A head lvol in the lvstore, exposed via NVMe-oF for the engine to consume.
+//   - A head lvol in the lvstore. It is exposed via NVMe-oF, except while an
+//     engine in this SPDK process uses it directly.
 //
 // The lvstore and head lvol survive volume detach (cleanupRequired=false on
 // Delete). They are torn down only on volume delete (cleanupRequired=true).
@@ -165,6 +167,11 @@ type ShardGroup struct {
 	ErrorMsg string
 
 	IsExposed bool
+	// exposePending is set when the head lvol should be exposed but its
+	// export may be missing or half removed, because a stop or a start of the
+	// export failed. Sync then repairs the export instead of moving the
+	// ShardGroup to Error, which the manager does not recover from.
+	exposePending bool
 
 	// UpdateCh should not be protected by the ShardGroup lock.
 	UpdateCh chan interface{}
@@ -528,7 +535,7 @@ func (sg *ShardGroup) refreshECSnapshotMapNoLock(spdkClient *spdkclient.Client) 
 		return b.DriverSpecific.Lvol.LvolStoreUUID == sg.LvsUUID
 	}
 
-	bdevLvolMap, err := GetBdevLvolMapWithFilter(spdkClient, filter)
+	bdevLvolMap, err := shardGroupGetBdevLvolMapWithFilter(spdkClient, filter)
 	if err != nil {
 		return errors.Wrapf(err, "failed to get lvol map for shardgroup %s", sg.Name)
 	}
@@ -841,6 +848,94 @@ func (sg *ShardGroup) ecBdevMayExistNoLock(spdkClient *spdkclient.Client) bool {
 	return len(bdevList) > 0
 }
 
+// StopExposeForLocalAttach stops exposing the head lvol over NVMe-oF and
+// returns its alias, so that an engine in the same SPDK process can use it
+// directly as a raid base bdev. The ShardGroup stays Running and keeps its
+// IP, port and NQN.
+//
+// notAttachable is set, with a nil error, when the engine has to connect
+// over NVMe-oF instead: address is not this ShardGroup's address (the engine
+// sends its RPCs there, so its I/O must go there too), or the ShardGroup is
+// not Running.
+func (sg *ShardGroup) StopExposeForLocalAttach(spdkClient *spdkclient.Client, address string) (alias, notAttachable string, err error) {
+	sg.Lock()
+	defer sg.Unlock()
+
+	if localAddress := net.JoinHostPort(sg.IP, strconv.Itoa(int(sg.Port))); localAddress != address {
+		return "", fmt.Sprintf("the requested address %s is not the address %s of the shardgroup in this process", address, localAddress), nil
+	}
+	if sg.State != types.InstanceStateRunning {
+		return "", fmt.Sprintf("the shardgroup is not running (state %s)", sg.State), nil
+	}
+
+	// While the head lvol is exposed, the NVMe-oF target holds an exclusive
+	// write claim on it, and the raid bdev cannot open it. A half-removed
+	// export left by a pending expose can hold the claim too.
+	if sg.IsExposed || sg.exposePending {
+		// StopExposeBdev removes the listener, the namespace and the
+		// subsystem in turn. A failure part way leaves an export that
+		// nothing can reach, so call it once more before giving up: it
+		// skips what is already gone and finishes the rest.
+		err := shardGroupStopExposeBdev(spdkClient, sg.Nqn)
+		if err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
+			sg.log.WithError(err).Warn("Failed to stop exposing the head lvol for local attach, trying once more")
+			err = shardGroupStopExposeBdev(spdkClient, sg.Nqn)
+		}
+		if err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
+			// The listener may be gone already. Let Sync find out and repair
+			// the export.
+			sg.exposePending = true
+			return "", "", errors.Wrapf(err, "failed to stop exposing shardgroup %s for local attach", sg.Name)
+		}
+		sg.IsExposed = false
+		sg.log.Info("Stopped exposing head lvol for local attach")
+	}
+	sg.exposePending = false
+
+	return sg.HeadAlias, "", nil
+}
+
+// StartExposeAfterLocalDetach exposes the head lvol over NVMe-oF again,
+// undoing StopExposeForLocalAttach. Call it only after the local engine has
+// deleted its raid bdev.
+//
+// If the head lvol cannot be exposed, the ShardGroup stays Running and
+// unexposed. It does not move to the Error state, because the manager never
+// recreates a ShardGroup in the Error state. An engine in this SPDK process
+// can still attach. An engine on another node cannot connect until Sync
+// exposes the head lvol again.
+func (sg *ShardGroup) StartExposeAfterLocalDetach(spdkClient *spdkclient.Client) error {
+	sg.Lock()
+	defer sg.Unlock()
+
+	if sg.State != types.InstanceStateRunning || sg.IsExposed {
+		return nil
+	}
+	return sg.exposeHeadNoLock(spdkClient)
+}
+
+// exposeHeadNoLock exposes the head lvol over NVMe-oF. On failure it sets
+// exposePending, so that Sync tries again. The caller must hold the
+// ShardGroup lock.
+func (sg *ShardGroup) exposeHeadNoLock(spdkClient *spdkclient.Client) error {
+	if err := shardGroupStartExposeBdev(spdkClient, sg.Nqn, sg.HeadLvolUUID, generateNGUID(sg.HeadLvolName),
+		sg.IP, strconv.Itoa(int(sg.Port))); err != nil {
+		// A failed expose can leave the subsystem behind without a
+		// namespace. Remove it, or the next expose fails because the
+		// subsystem already exists.
+		if stopErr := shardGroupStopExposeBdev(spdkClient, sg.Nqn); stopErr != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(stopErr) {
+			sg.log.WithError(stopErr).Warn("Failed to remove the NVMe-oF subsystem after a failed expose")
+		}
+		sg.exposePending = true
+		return errors.Wrapf(err, "failed to expose head lvol of shardgroup %s", sg.Name)
+	}
+	sg.IsExposed = true
+	sg.exposePending = false
+	sg.log.Info("Exposed head lvol again")
+
+	return nil
+}
+
 // Delete tears down the EC stack with cleanupRequired discipline.
 //
 // cleanupRequired=true (volume deletion path): full teardown - delete head
@@ -888,12 +983,14 @@ func (sg *ShardGroup) Delete(spdkClient *spdkclient.Client, cleanupRequired bool
 
 	sg.log.Infof("Deleting shardgroup with cleanupRequired=%v", cleanupRequired)
 
-	// 1. Stop NVMe-oF expose of the head lvol.
-	if sg.IsExposed {
-		if err := spdkClient.StopExposeBdev(sg.Nqn); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
+	// 1. Stop NVMe-oF expose of the head lvol. A pending expose can have left
+	//    a half-removed export behind, so stop that too.
+	if sg.IsExposed || sg.exposePending {
+		if err := shardGroupStopExposeBdev(spdkClient, sg.Nqn); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
 			return errors.Wrapf(err, "failed to stop exposing shardgroup %s", sg.Name)
 		}
 		sg.IsExposed = false
+		sg.exposePending = false
 	}
 
 	// 2. Release allocated port.
@@ -944,19 +1041,18 @@ func (sg *ShardGroup) Delete(spdkClient *spdkclient.Client, cleanupRequired bool
 	return nil
 }
 
-// Sync is a passive validator that mirrors Shard.Sync and Replica.Sync. It
-// never re-allocates a port and never re-exposes the bdev. Behavior depends
-// on the current state:
+// Sync checks the ShardGroup against the live SPDK state. It never
+// re-allocates a port. Behavior depends on the current state:
 //
-//   - Pending: walks to Stopped (newly discovered after process restart;
+//   - Pending: moves to Stopped (newly discovered after process restart;
 //     the ShardGroup controller's recovery path replaces or re-provisions).
-//   - Running: validates that the live exposed port matches sg.Port; any
-//     drift transitions to Error.
+//   - Running: checks that the live export matches IsExposed and sg.Port. A
+//     mismatch moves the ShardGroup to Error. While exposePending is set, a
+//     missing export is exposed again instead.
 //   - other: no-op.
 //
-// In-place re-expose is deliberately avoided. Recovery of a ShardGroup
-// process on a different node uses the salvage path (ShardGroupCreate with
-// salvage_requested=true), not Sync.
+// Sync does not recover a ShardGroup on a different node. That uses the
+// salvage path (ShardGroupCreate with salvage_requested=true).
 func (sg *ShardGroup) Sync(spdkClient *spdkclient.Client) (err error) {
 	sg.Lock()
 	prevState, prevErrorMsg := sg.State, sg.ErrorMsg
@@ -988,20 +1084,37 @@ func (sg *ShardGroup) Sync(spdkClient *spdkclient.Client) (err error) {
 		return nil
 	}
 
-	subsystemMap, err := GetNvmfSubsystemMap(spdkClient)
+	// A pending expose is retried here. A failure is only logged: it is not a
+	// state mismatch, and the next Sync tries again. A revert that failed to
+	// clone the snapshot leaves no head lvol to expose.
+	if !sg.IsExposed && sg.exposePending && sg.HeadLvolUUID != "" {
+		if exposeErr := sg.exposeHeadNoLock(spdkClient); exposeErr != nil {
+			sg.log.WithError(exposeErr).Warn("Failed to expose the head lvol again, will retry on the next sync")
+		}
+	}
+
+	subsystemMap, err := shardGroupGetNvmfSubsystemMap(spdkClient)
 	if err != nil {
 		return err
 	}
 
 	exposedPort, exposedPortErr := getExposedPort(subsystemMap[sg.Nqn])
 	if sg.IsExposed {
+		if exposedPortErr != nil && sg.exposePending {
+			sg.log.WithError(exposedPortErr).Warn("Found the head lvol export half removed after a failed stop, will expose it again on the next sync")
+			sg.IsExposed = false
+			return nil
+		}
 		if exposedPortErr != nil {
 			return failSync(errors.Wrapf(exposedPortErr, "failed to find the actual port in subsystem NQN %s for shardgroup %s, which should be exposed at %d", sg.Nqn, sg.Name, sg.Port))
 		}
 		if exposedPort != sg.Port {
 			return failSync(fmt.Errorf("found mismatching between the actual exposed port %d and the recorded port %d for exposed shardgroup %s", exposedPort, sg.Port, sg.Name))
 		}
-	} else if exposedPortErr == nil {
+		// The listener is still there, so the export works. An engine may be
+		// connected through it.
+		sg.exposePending = false
+	} else if exposedPortErr == nil && !sg.exposePending {
 		return failSync(fmt.Errorf("found the actual port %d in subsystem NQN %s for shardgroup %s, which should not be exposed", exposedPort, sg.Nqn, sg.Name))
 	}
 
@@ -1034,23 +1147,25 @@ func (sg *ShardGroup) SetErrorState() {
 	}
 }
 
-// Expand grows the EC stack in place after each shard has been
-// resized: bdev_ec_resize -> bdev_lvol_grow_lvstore -> bdev_lvol_resize on the
-// head lvol. The engine's raid1 layer auto-grows via NVMe AER when the
-// exposed namespace size changes; no engine-side SPDK call is needed.
+// Expand grows the EC stack to newSize in place. It resizes bdev_ec, grows
+// the lvstore, and then resizes the head lvol.
 //
-// All k+m shards must be resized via ShardExpand on their nodes before
-// calling this.
+// All k+m shards must already be at the new size. This function does not
+// resize them.
 //
 // creationSize is the volume size when the ShardGroup was created. The
-// lvstore metadata is sized at creation for EcLvstoreMaxGrowthFactor x that
-// size, so expansion beyond the ceiling is rejected. Zero means unknown:
-// the check is skipped and the post-grow capacity check is the backstop.
+// function rejects a newSize above EcLvstoreMaxGrowthFactor times
+// creationSize. A creationSize of zero means unknown and skips this check.
 //
-// Unlike Shard.Expand, a failure here does not set Error on the
-// ShardGroup directly. Sync sees IsExposed=true with no live subsystem
-// and moves the ShardGroup to Error. The two layers recover differently,
-// so do not copy the Shard.Expand error-marking defer here.
+// On failure, Expand returns the error and does not change the state. A
+// failure before the head lvol resize leaves the ShardGroup serving at the
+// old size, and Expand can be called again. A failure during the resize of
+// an exposed head lvol leaves the NVMe-oF subsystem down, and the next Sync
+// sets Error.
+//
+// Do not set Error on every failure as Shard.Expand does for an exposed
+// shard. An early failure would then put a working ShardGroup into Error, and
+// Expand could not be called again.
 func (sg *ShardGroup) Expand(spdkClient *spdkclient.Client, newSize, creationSize uint64) (err error) {
 	sg.Lock()
 	prevSpecSize := sg.SpecSize
@@ -1153,28 +1268,19 @@ func (sg *ShardGroup) Expand(spdkClient *spdkclient.Client, newSize, creationSiz
 
 	// 4. Resize the head lvol.
 	//
-	// Why the teardown is mandatory: without it, bdev_lvol_resize HANGS on
-	// this topology. The engine and ShardGroup share one SPDK reactor (one
-	// IM pod per node, forced by reconcileShardGroup's NodeID co-location
-	// rule), and the engine's bdev_nvme initiator is loopback-attached to
-	// this head-lvol's NVMe-oF target. When bdev_lvol_resize fires the
-	// freeze barrier inside spdk_blob_resize, the barrier needs every
-	// blobstore channel to acknowledge - but those channels are busy
-	// serving I/O from the loopback initiator on the same reactor. After
-	// ~60s keep-alive timers fire, the controller enters reset mid-flight,
-	// AER processing aborts, and the cleanup paths heap-corrupt the SPDK
-	// process (observed empirically at the shard layer when the same
-	// teardown was removed there).
+	// If the head lvol is exposed, stop exposing it first. Resizing an
+	// exposed lvol hung bdev_lvol_resize when the engine was connected over
+	// NVMe-oF from the same reactor; the cause in SPDK is not confirmed.
+	// With a direct base bdev there is no teardown: I/O from the raid bdev
+	// continues during the resize.
 	//
-	// Cost paid (compensated in Engine.ExpandViaBackendReset): tearing down
-	// the subsystem destroys the AER source, so the engine's bdev_nvme cache
-	// of the local nvmf-shardgroupn1 bdev's blockcnt is stale after
-	// StartExposeBdev re-establishes the connection.
-	// Engine.ExpandViaBackendReset compensates with an explicit
-	// bdev_nvme_reset_controller that triggers the SPDK reset-refresh
-	// patch's blockcnt comparison.
-	if err := spdkClient.StopExposeBdev(sg.Nqn); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
-		return errors.Wrapf(err, "failed to stop exposing shardgroup %s before head-lvol resize", sg.Name)
+	// Stopping the export also drops the size change event for a connected
+	// engine. Its nvme bdev keeps the old size until the controller is
+	// reset or reconnects.
+	if sg.IsExposed {
+		if err := spdkClient.StopExposeBdev(sg.Nqn); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
+			return errors.Wrapf(err, "failed to stop exposing shardgroup %s before head-lvol resize", sg.Name)
+		}
 	}
 
 	resized, err := spdkClient.BdevLvolResize(sg.HeadAlias, util.BytesToMiB(newSize))
@@ -1185,9 +1291,11 @@ func (sg *ShardGroup) Expand(spdkClient *spdkclient.Client, newSize, creationSiz
 		return fmt.Errorf("head lvol %s was not resized", sg.HeadAlias)
 	}
 
-	if err := spdkClient.StartExposeBdev(sg.Nqn, sg.HeadLvolUUID, generateNGUID(sg.HeadLvolName),
-		sg.IP, strconv.Itoa(int(sg.Port)), helpertypes.InternalHostNQN); err != nil {
-		return errors.Wrapf(err, "failed to re-expose shardgroup %s after head-lvol resize", sg.Name)
+	if sg.IsExposed {
+		if err := spdkClient.StartExposeBdev(sg.Nqn, sg.HeadLvolUUID, generateNGUID(sg.HeadLvolName),
+			sg.IP, strconv.Itoa(int(sg.Port)), helpertypes.InternalHostNQN); err != nil {
+			return errors.Wrapf(err, "failed to re-expose shardgroup %s after head-lvol resize", sg.Name)
+		}
 	}
 
 	if err := sg.refreshECSnapshotMapNoLock(spdkClient); err != nil {
@@ -1323,6 +1431,11 @@ func (sg *ShardGroup) SnapshotDelete(spdkClient *spdkclient.Client, snapshotName
 //
 // Sequence: unexpose head -> delete head lvol -> clone from snapshot ->
 // re-expose with the new head lvol UUID.
+//
+// The new head lvol is exposed only if the old one was. An unexposed head
+// lvol means that an engine in this SPDK process uses it directly. After
+// the revert, the engine adds the new head lvol to its raid bdev, and a
+// raid bdev cannot use an exposed lvol.
 func (sg *ShardGroup) SnapshotRevert(spdkClient *spdkclient.Client, snapshotName string) error {
 	sg.Lock()
 	prevHeadLvolUUID, prevIsExposed := sg.HeadLvolUUID, sg.IsExposed
@@ -1350,30 +1463,34 @@ func (sg *ShardGroup) SnapshotRevert(spdkClient *spdkclient.Client, snapshotName
 
 	sg.log.Infof("Reverting shardgroup to snapshot %s", snapshotName)
 
-	if sg.IsExposed {
-		if err := spdkClient.StopExposeBdev(sg.Nqn); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
+	exposeAfterRevert := sg.IsExposed || sg.exposePending
+	if exposeAfterRevert {
+		// If a step below fails, Sync exposes the head lvol again, as long
+		// as there is one.
+		sg.exposePending = true
+		if err := shardGroupStopExposeBdev(spdkClient, sg.Nqn); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
 			return errors.Wrapf(err, "failed to stop exposing shardgroup %s before revert", sg.Name)
 		}
 		sg.IsExposed = false
 	}
 
-	if _, err := spdkClient.BdevLvolDelete(sg.HeadAlias); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
+	if err := shardGroupLvolDelete(spdkClient, sg.HeadAlias); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
 		return errors.Wrapf(err, "failed to delete head lvol %s during revert", sg.HeadAlias)
 	}
 	sg.HeadLvolUUID = ""
 
 	snapAlias := spdktypes.GetLvolAlias(sg.LvsName, snapshotName)
-	newHeadUUID, err := spdkClient.BdevLvolClone(snapAlias, sg.HeadLvolName)
+	newHeadUUID, err := shardGroupLvolClone(spdkClient, snapAlias, sg.HeadLvolName)
 	if err != nil {
 		return errors.Wrapf(err, "failed to clone snapshot %s as new head", snapshotName)
 	}
 	sg.HeadLvolUUID = newHeadUUID
 
-	if err := spdkClient.StartExposeBdev(sg.Nqn, sg.HeadLvolUUID, generateNGUID(sg.HeadLvolName),
-		sg.IP, strconv.Itoa(int(sg.Port)), helpertypes.InternalHostNQN); err != nil {
-		return errors.Wrapf(err, "failed to re-expose head lvol after revert")
+	if exposeAfterRevert {
+		if err := sg.exposeHeadNoLock(spdkClient); err != nil {
+			return errors.Wrapf(err, "failed to re-expose head lvol after revert")
+		}
 	}
-	sg.IsExposed = true
 
 	if err := sg.refreshECSnapshotMapNoLock(spdkClient); err != nil {
 		return errors.Wrapf(err, "failed to refresh shardgroup snapshot/head cache after snapshot revert for %s", sg.Name)

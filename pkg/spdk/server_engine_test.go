@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	grpccodes "google.golang.org/grpc/codes"
@@ -14,7 +15,9 @@ import (
 	"github.com/longhorn/types/pkg/generated/spdkrpc"
 
 	commonnet "github.com/longhorn/go-common-libs/net"
+	spdkclient "github.com/longhorn/go-spdk-helper/pkg/spdk/client"
 
+	"github.com/longhorn/longhorn-spdk-engine/pkg/client"
 	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
 )
 
@@ -398,6 +401,192 @@ func (s *TestSuite) TestServerEngineSnapshotHashStatusUnimplementedForShardedEng
 	})
 	c.Assert(err, NotNil)
 	c.Assert(grpcstatus.Code(err), Equals, grpccodes.Unimplemented)
+}
+
+// The engine uses the head lvol of a Running ShardGroup in this Server
+// directly, when the requested address is the address of that ShardGroup.
+// In every other case it connects over NVMe-oF, and the head lvol stays
+// exposed.
+func (s *TestSuite) TestStopExposeLocalShardGroup(c *C) {
+	fmt.Println("Testing Server.stopExposeLocalShardGroup returns the head lvol alias only for a Running local ShardGroup at the requested address")
+
+	_, _, restore := mockShardGroupExposeBdev(nil, nil)
+	sg := newExposedLocalShardGroup()
+	sgAddress := "10.0.0.1:20002"
+	srv := &Server{shardGroupMap: map[string]*ShardGroup{sg.Name: sg}}
+
+	c.Assert(srv.stopExposeLocalShardGroup(nil, "on-another-node", "10.0.0.2:20002"), Equals, "")
+
+	// Same name, but the request points to a ShardGroup on another node.
+	c.Assert(srv.stopExposeLocalShardGroup(nil, sg.Name, "10.0.0.2:20002"), Equals, "")
+	c.Assert(sg.IsExposed, Equals, true)
+
+	sg.State = lhtypes.InstanceStateStopped
+	c.Assert(srv.stopExposeLocalShardGroup(nil, sg.Name, sgAddress), Equals, "")
+	c.Assert(sg.IsExposed, Equals, true)
+
+	sg.State = lhtypes.InstanceStateRunning
+	c.Assert(srv.stopExposeLocalShardGroup(nil, sg.Name, sgAddress), Equals, sg.HeadAlias)
+	c.Assert(sg.IsExposed, Equals, false)
+	restore()
+
+	_, _, restore = mockShardGroupExposeBdev(fmt.Errorf("stop failed"), nil)
+	defer restore()
+	sg.IsExposed = true
+	c.Assert(srv.stopExposeLocalShardGroup(nil, sg.Name, sgAddress), Equals, "")
+	c.Assert(sg.IsExposed, Equals, true)
+}
+
+// EngineDelete exposes the head lvol again for each ShardGroup the engine
+// used directly. A ShardGroup that was deleted first is skipped.
+func (s *TestSuite) TestStartExposeLocalShardGroups(c *C) {
+	fmt.Println("Testing the head lvols an engine used directly are found and exposed again")
+
+	_, started, restore := mockShardGroupExposeBdev(nil, nil)
+	defer restore()
+
+	sg := newExposedLocalShardGroup()
+	sg.IsExposed = false
+	srv := &Server{shardGroupMap: map[string]*ShardGroup{sg.Name: sg}}
+
+	e := NewEngine("engine-a", "vol-a", lhtypes.FrontendEmpty, commonnet.IPFamilyUnspecified, 10, make(chan interface{}, 1), defaultTestSnapshotMaxCount, nil)
+	e.backends = map[string]Backend{
+		sg.Name: newShardGroupBackend(sg.Name, "10.0.0.1:20002", sg.HeadAlias, nil),
+	}
+	c.Assert(getLocalShardGroupNames(e), DeepEquals, []string{sg.Name})
+
+	e.backends = map[string]Backend{
+		sg.Name: newShardGroupBackend(sg.Name, "10.0.0.1:20002", "", nil),
+		"r1":    newReplicaBackend("r1", "10.0.0.1:1234", nil),
+	}
+	c.Assert(getLocalShardGroupNames(e), HasLen, 0)
+
+	srv.startExposeLocalShardGroups(nil, []string{sg.Name, "deleted-first"})
+	c.Assert(sg.IsExposed, Equals, true)
+	c.Assert(*started, DeepEquals, []string{sg.Nqn})
+}
+
+// EngineCreate stops exposing the head lvol of a local ShardGroup for the
+// engine to use. When the engine does not take it, EngineCreate exposes it
+// again.
+func (s *TestSuite) TestEngineCreateExposesUnusedLocalShardGroupAgain(c *C) {
+	fmt.Println("Testing Server.EngineCreate exposes the head lvol again when the engine does not take it")
+
+	stopped, started, restore := mockShardGroupExposeBdev(nil, nil)
+	defer restore()
+
+	sg := newExposedLocalShardGroup()
+	srv := &Server{
+		engineMap:     map[string]*Engine{},
+		shardGroupMap: map[string]*ShardGroup{sg.Name: sg},
+		updateChs: map[lhtypes.InstanceType]chan interface{}{
+			lhtypes.InstanceTypeEngine: make(chan interface{}, 1),
+		},
+		// The size validation fails, so Create returns before the engine
+		// takes any backend.
+		newServiceClient: func(string) (*client.SPDKClient, error) {
+			return nil, fmt.Errorf("unreachable")
+		},
+	}
+
+	_, err := srv.EngineCreate(context.Background(), &spdkrpc.EngineCreateRequest{
+		Name:              "engine-a",
+		VolumeName:        "vol-a",
+		SpecSize:          10,
+		DataLayoutType:    spdkrpc.DataLayoutType_DATA_LAYOUT_TYPE_SHARDED,
+		ReplicaAddressMap: map[string]string{sg.Name: "10.0.0.1:20002"},
+	})
+
+	c.Assert(err, NotNil)
+	c.Assert(*stopped, DeepEquals, []string{sg.Nqn})
+	c.Assert(*started, DeepEquals, []string{sg.Nqn})
+	c.Assert(sg.IsExposed, Equals, true)
+}
+
+// EngineDelete keeps the engine registered until the head lvol is exposed
+// again, even when the same engine is deleted twice at the same time. A new
+// engine with the same name could otherwise take the head lvol too early.
+func (s *TestSuite) TestEngineDeleteTwiceKeepsEngineUntilExposed(c *C) {
+	fmt.Println("Testing a second Server.EngineDelete waits until the first one has exposed the head lvol again")
+
+	_, _, restore := mockShardGroupExposeBdev(nil, nil)
+	defer restore()
+
+	exposing := make(chan struct{})
+	releaseExpose := make(chan struct{})
+	shardGroupStartExposeBdev = func(*spdkclient.Client, string, string, string, string, string) error {
+		close(exposing)
+		<-releaseExpose
+		return nil
+	}
+
+	var raidDeletes atomic.Int32
+	originalRaidDelete := engineBdevRaidDelete
+	defer func() { engineBdevRaidDelete = originalRaidDelete }()
+	engineBdevRaidDelete = func(*spdkclient.Client, string) (bool, error) {
+		raidDeletes.Add(1)
+		return true, nil
+	}
+
+	sg := newExposedLocalShardGroup()
+	sg.IsExposed = false
+	e := NewEngine("engine-a", "vol-a", lhtypes.FrontendEmpty, commonnet.IPFamilyUnspecified, 10, make(chan any, 2), defaultTestSnapshotMaxCount, nil)
+	e.State = lhtypes.InstanceStateRunning
+	e.backends = map[string]Backend{
+		sg.Name: newShardGroupBackend(sg.Name, "10.0.0.1:20002", sg.HeadAlias, nil),
+	}
+	srv := &Server{
+		engineMap:     map[string]*Engine{e.Name: e},
+		shardGroupMap: map[string]*ShardGroup{sg.Name: sg},
+	}
+
+	startDelete := func() chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := srv.EngineDelete(context.Background(), &spdkrpc.EngineDeleteRequest{Name: e.Name})
+			done <- err
+		}()
+		return done
+	}
+	waitDelete := func(done chan error) error {
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("timed out waiting for EngineDelete")
+		}
+	}
+
+	firstDone := startDelete()
+	select {
+	case <-exposing:
+	case <-time.After(5 * time.Second):
+		c.Fatal("the first EngineDelete did not expose the head lvol")
+	}
+
+	secondDone := startDelete()
+	secondReturnedEarly := false
+	select {
+	case err := <-secondDone:
+		secondReturnedEarly = true
+		c.Check(err, IsNil)
+	case <-time.After(100 * time.Millisecond):
+	}
+	srv.RLock()
+	registered := srv.engineMap[e.Name] == e
+	srv.RUnlock()
+
+	close(releaseExpose)
+	c.Assert(waitDelete(firstDone), IsNil)
+	c.Assert(secondReturnedEarly, Equals, false)
+	c.Assert(registered, Equals, true)
+	c.Assert(waitDelete(secondDone), IsNil)
+
+	c.Assert(sg.IsExposed, Equals, true)
+	c.Assert(srv.engineMap, HasLen, 0)
+	// The second call must not delete a raid bdev by name: it could belong to
+	// a new engine.
+	c.Assert(raidDeletes.Load(), Equals, int32(1))
 }
 
 // TestEngineCreateUsesServerIPFamily makes sure that Server.EngineCreate gives
