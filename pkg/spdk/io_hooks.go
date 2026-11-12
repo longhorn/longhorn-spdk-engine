@@ -72,6 +72,14 @@ var (
 	shardGroupGetEcBdevs      = func(cli *spdkclient.Client, name string) ([]spdktypes.BdevEcInfo, error) {
 		return cli.BdevEcGetBdevs(name)
 	}
+	shardGroupFailEcBaseBdev = func(cli *spdkclient.Client, name string, slot uint32) error {
+		_, err := cli.BdevEcFailBaseBdev(name, slot)
+		return err
+	}
+	shardGroupDetachNvmeController = func(cli *spdkclient.Client, name string) error {
+		_, err := cli.BdevNvmeDetachController(name)
+		return err
+	}
 	shardGroupReplaceEcBaseBdev = func(cli *spdkclient.Client, name string, slot uint32, newBdevName string) (
 		spdktypes.BdevEcReplaceBaseBdevResponse, error) {
 		return cli.BdevEcReplaceBaseBdev(name, slot, newBdevName)
