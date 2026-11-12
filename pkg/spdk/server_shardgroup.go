@@ -17,8 +17,8 @@ import (
 	"github.com/longhorn/longhorn-spdk-engine/pkg/util"
 )
 
-// ShardGroupCreate provisions the EC stack on this node: NVMe-attach to all
-// k+m shards, create bdev_ec, create lvstore + head lvol, expose via NVMe-oF.
+// ShardGroupCreate provisions the EC stack on this node: attach all k+m
+// shards, create bdev_ec, create lvstore + head lvol, expose via NVMe-oF.
 // With salvage_requested=true, dispatches to the recovery path that preserves
 // the existing lvstore on bdev_ec.
 func (s *Server) ShardGroupCreate(ctx context.Context, req *spdkrpc.ShardGroupCreateRequest) (ret *spdkrpc.ShardGroup, err error) {

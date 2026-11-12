@@ -45,21 +45,51 @@ const (
 // 3 attempts still absorbs a transient reconnect.
 const salvageConnectMaxRetries = 3
 
-// attachShardBaseBdev connects to the shard over NVMe-oF and returns the
-// NVMe initiator bdev name.
+// attachShardBaseBdev returns the base bdev name for the slot:
+//   - Remote shard: connects to it over NVMe-oF and returns the NVMe
+//     initiator bdev name.
+//   - Local shard: stops exposing it over NVMe-oF, so that bdev_ec can open
+//     its lvol for writing, and returns the lvol alias. A local shard that
+//     cannot be attached directly is treated as a remote shard from here
+//     on: LocalShard is cleared, so detach and force-fail handle the slot as
+//     an NVMe-oF slot.
+//
+// Lock order: the caller already holds the ShardGroup lock, and for a local
+// shard this function also takes the shard lock. Always take the ShardGroup
+// lock before a shard lock, never the other way around, to avoid a deadlock.
 func (sg *ShardGroup) attachShardBaseBdev(spdkClient *spdkclient.Client, endpoint *ShardEndpoint, connectAttempts int) (string, error) {
+	if endpoint.LocalShard != nil {
+		bdevName, notAttachable, err := endpoint.LocalShard.StopExposeForLocalAttach(spdkClient, endpoint.Address)
+		if err != nil {
+			return "", errors.Wrapf(err, "failed to attach slot %d to local shard %s", endpoint.SlotIndex, endpoint.LocalShard.Name)
+		}
+		if notAttachable == "" {
+			sg.log.Infof("Attaching slot %d directly to local lvol %s", endpoint.SlotIndex, bdevName)
+			return bdevName, nil
+		}
+		sg.log.Warnf("Attaching slot %d over NVMe-oF instead of local shard %s: %s", endpoint.SlotIndex, endpoint.LocalShard.Name, notAttachable)
+		endpoint.LocalShard = nil
+	}
 	controllerName := GetShardLvolName(sg.VolumeName, endpoint.SlotIndex)
-	bdevName, err := connectNVMfBdev(spdkClient, controllerName, endpoint.Address,
+	bdevName, err := shardGroupConnectNVMfBdev(spdkClient, controllerName, endpoint.Address,
 		ecShardCtrlrLossTimeoutSec, ecShardFastIOFailTimeoutSec, connectAttempts, retryInterval)
 	if err != nil {
 		return "", errors.Wrapf(err, "failed to connect shard %s at %s", controllerName, endpoint.Address)
 	}
+	sg.log.Infof("Attached slot %d to remote shard at %s over NVMe-oF as bdev %s", endpoint.SlotIndex, endpoint.Address, bdevName)
 	return bdevName, nil
 }
 
-// detachShardBaseBdev detaches the shard's NVMe-oF controller. A controller
-// that is already gone is not an error.
+// detachShardBaseBdev releases the base bdev of a slot. It is the reverse of
+// attachShardBaseBdev:
+//   - Remote shard: detaches its NVMe-oF controller. A controller that is
+//     already gone is not an error.
+//   - Local shard: exposes the shard over NVMe-oF again. Call it only when
+//     bdev_ec is not using the shard.
 func (sg *ShardGroup) detachShardBaseBdev(spdkClient *spdkclient.Client, endpoint *ShardEndpoint) error {
+	if endpoint.LocalShard != nil {
+		return endpoint.LocalShard.StartExposeAfterLocalDetach(spdkClient)
+	}
 	controllerName := GetShardLvolName(sg.VolumeName, endpoint.SlotIndex)
 	if _, err := spdkClient.BdevNvmeDetachController(controllerName); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
 		return errors.Wrapf(err, "failed to detach controller %s", controllerName)
@@ -70,7 +100,8 @@ func (sg *ShardGroup) detachShardBaseBdev(spdkClient *spdkclient.Client, endpoin
 // ShardGroup is the SPDK-side process state for an EC volume's lvstore + head
 // lvol layer. Each ShardGroup process owns:
 //
-//   - k+m NVMe-oF connections to shard endpoints (the base bdevs).
+//   - The k+m base bdevs: the lvol of each shard in this SPDK process, and an
+//     NVMe-oF connection to each other shard.
 //   - A bdev_ec on top of those shard bdevs.
 //   - A per-volume lvstore on top of bdev_ec.
 //   - A head lvol in the lvstore, exposed via NVMe-oF for the engine to consume.
@@ -147,12 +178,15 @@ type ShardEndpoint struct {
 	Address   string // ip:port
 	SlotIndex uint32
 	// LocalShard is the shard when a shard with this name runs in this SPDK
-	// process. It lets the ShardGroup use the shard's lvol directly instead
-	// of connecting over NVMe-oF. Nil means the shard runs on another node
-	// and is attached over NVMe-oF to Address.
+	// process. The ShardGroup attaches its lvol directly instead of over
+	// NVMe-oF, and the shard is not exposed over NVMe-oF for as long as
+	// bdev_ec uses the lvol. Nil means the slot is attached over NVMe-oF to
+	// Address.
 	//
 	// The Server sets this field at create and replace time from its shard
-	// map, without checking the shard. The field is never persisted; a
+	// map, without checking the shard. attachShardBaseBdev checks the
+	// address and state when it attaches the slot, and clears the field
+	// when it falls back to NVMe-oF. The field is never persisted; a
 	// ShardGroup recreated on another node resolves it again there.
 	LocalShard *Shard
 }
@@ -568,8 +602,8 @@ func (sg *ShardGroup) refreshECSnapshotMapNoLock(spdkClient *spdkclient.Client) 
 	return nil
 }
 
-// Create materializes the EC stack on disk: NVMe-attach to all k+m shards,
-// create bdev_ec, create lvstore on bdev_ec, create the head lvol, expose via
+// Create materializes the EC stack on disk: attach all k+m shards, create
+// bdev_ec, create lvstore on bdev_ec, create the head lvol, expose via
 // NVMe-oF. The lvstore + head lvol persist across volume detach/re-attach;
 // they are removed only by Delete with cleanupRequired=true.
 func (sg *ShardGroup) Create(spdkClient *spdkclient.Client, superiorPortAllocator *commonbitmap.Bitmap) (ret *spdkrpc.ShardGroup, err error) {
@@ -597,9 +631,20 @@ func (sg *ShardGroup) Create(spdkClient *spdkclient.Client, superiorPortAllocato
 		return nil, grpcstatus.Errorf(grpccodes.FailedPrecondition, "invalid state %s for shardgroup %s creation", sg.State, sg.Name)
 	}
 
+	// Create unexposes the local shards for bdev_ec. If Create fails, the
+	// ShardGroup goes to Error and nothing retries it, so the shards have
+	// to be exposed again here, unless bdev_ec already holds them. Then
+	// only Delete may expose them, after it removes the bdev_ec. A lost
+	// BdevEcCreate response leaves shardsInUse false with the bdev in
+	// place, so SPDK is asked before the shards are exposed.
+	shardsInUse := false
+
 	defer func() {
 		if err != nil {
 			sg.log.WithError(err).Errorf("Failed to create shardgroup %s", sg.Name)
+			if !shardsInUse && !sg.ecBdevMayExistNoLock(spdkClient) {
+				sg.exposeLocalShardsNoLock(spdkClient)
+			}
 			sg.State = types.InstanceStateError
 			sg.ErrorMsg = err.Error()
 			ret = ServiceShardGroupToProtoShardGroup(sg)
@@ -669,6 +714,8 @@ func (sg *ShardGroup) Create(spdkClient *spdkclient.Client, superiorPortAllocato
 		sg.SalvageRequested); err != nil {
 		return nil, errors.Wrapf(err, "failed to create EC bdev %s", sg.EcBdevName)
 	}
+	// bdev_ec now holds the shards; exposing one would give it a second writer.
+	shardsInUse = true
 
 	// Always try to discover an existing lvstore/head first. This makes
 	// clean detach -> recreate idempotent even when salvage_requested=false.
@@ -762,6 +809,38 @@ func (sg *ShardGroup) Create(spdkClient *spdkclient.Client, superiorPortAllocato
 	return ServiceShardGroupToProtoShardGroup(sg), nil
 }
 
+// exposeLocalShardsNoLock exposes every local shard over NVMe-oF again. A
+// failure is logged and the remaining shards are still handled.
+//
+// The caller must hold the ShardGroup lock. Call it only when bdev_ec is not
+// using the shards, because an exposed shard must not have a second writer.
+func (sg *ShardGroup) exposeLocalShardsNoLock(spdkClient *spdkclient.Client) {
+	for shardName, endpoint := range sg.Shards {
+		if endpoint.LocalShard == nil {
+			continue
+		}
+		if err := endpoint.LocalShard.StartExposeAfterLocalDetach(spdkClient); err != nil {
+			sg.log.WithError(err).Warnf("Failed to expose local shard %s again", shardName)
+		}
+	}
+}
+
+// ecBdevMayExistNoLock reports whether SPDK has the EC bdev of this
+// ShardGroup, or whether that cannot be told. While the bdev may exist, the
+// local shards must stay unexposed, because the bdev holds their lvols. The
+// caller must hold the ShardGroup lock.
+func (sg *ShardGroup) ecBdevMayExistNoLock(spdkClient *spdkclient.Client) bool {
+	bdevList, err := shardGroupGetEcBdevs(spdkClient, sg.EcBdevName)
+	if err != nil {
+		if jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
+			return false
+		}
+		sg.log.WithError(err).Warnf("Cannot tell whether EC bdev %s exists; leaving the local shards unexposed", sg.EcBdevName)
+		return true
+	}
+	return len(bdevList) > 0
+}
+
 // Delete tears down the EC stack with cleanupRequired discipline.
 //
 // cleanupRequired=true (volume deletion path): full teardown - delete head
@@ -851,7 +930,10 @@ func (sg *ShardGroup) Delete(spdkClient *spdkclient.Client, cleanupRequired bool
 		return errors.Wrapf(err, "failed to delete EC bdev %s for shardgroup %s", sg.EcBdevName, sg.Name)
 	}
 
-	// 5. Disconnect NVMe-oF controllers from all shards (best-effort).
+	// 5. Detach all shards: disconnect the NVMe-oF controller of each
+	//    remote shard, and expose each local shard again. A failure is
+	//    logged and does not fail Delete. A local shard that cannot be
+	//    exposed moves to the Error state.
 	for shardName, endpoint := range sg.Shards {
 		if detachErr := sg.detachShardBaseBdev(spdkClient, endpoint); detachErr != nil {
 			sg.log.WithError(detachErr).Warnf("Failed to detach shard %s; continuing", shardName)
@@ -1012,34 +1094,26 @@ func (sg *ShardGroup) Expand(spdkClient *spdkclient.Client, newSize, creationSiz
 
 	sg.log.Infof("Expanding shardgroup to size %d", newSize)
 
-	// 1. Refresh each base bdev's cached blockcnt by resetting its NVMe controller.
+	// 1. Make each remote base bdev pick up its shard's new size.
 	//
-	// Per-shard ShardExpand on each shard node already grew the shard lvol on
-	// disk, but it had to tear down and re-expose the shard's NVMe-oF subsystem
-	// to do so safely - the subsystem teardown is load-bearing to prevent
-	// bdev_lvol_resize hanging on the loopback-attached exposed lvol. The
-	// teardown breaks the AER_NS_ATTR_CHANGED chain that would otherwise
-	// propagate the new size to this process's bdev_nvme initiator. The
-	// local nvmf-shardXn1 bdev therefore still reports its pre-resize
-	// blockcnt cached at initial attach time.
+	// ShardExpand stops and restarts the shard's export while it resizes
+	// the lvol, so the nvme bdev here never hears about the new size and
+	// keeps the size it saw at attach time. Resetting the controller makes
+	// it reconnect and read the size again. This relies on a Longhorn patch
+	// to SPDK's bdev_nvme reconnect path; without it the size does not
+	// change, BdevEcResize below does nothing, and the capacity check
+	// rejects the expansion. The bdev stays registered during the reset,
+	// so bdev_ec sees a resize and the slot stays NORMAL.
 	//
-	// bdev_nvme_reset_controller, combined with the SPDK reset-refresh patch
-	// in module/bdev/nvme/bdev_nvme.c (function bdev_nvme_reconnect_ctrlr_poll),
-	// is the compensation: the reset destroys and recreates qpairs, reconnects
-	// to the re-exposed subsystem, and the patched reconnect-poll path compares
-	// cached blockcnt against the post-reconnect num_sectors and calls
-	// spdk_bdev_notify_blockcnt_change on the local bdev when they differ.
-	// The local bdev stays registered throughout - bdev_ec sees a
-	// BDEV_EVENT_RESIZE (no-op) instead of BDEV_EVENT_REMOVE (failure cascade),
-	// so the slot stays NORMAL with no spurious rebuild triggered.
-	//
-	// Without the SPDK patch this reset is a no-op for size refresh, the
-	// BdevEcResize below would be a no-op (resized=false), and the
-	// post-grow capacity check would reject the expansion.
-	for slotIndex := uint32(0); slotIndex < sg.DataChunks+sg.ParityChunks; slotIndex++ {
-		controllerName := GetShardLvolName(sg.VolumeName, slotIndex)
+	// A shard in this process needs no reset: its lvol already reported
+	// the new size to bdev_ec.
+	for shardName, endpoint := range sg.Shards {
+		if endpoint.LocalShard != nil {
+			continue
+		}
+		controllerName := GetShardLvolName(sg.VolumeName, endpoint.SlotIndex)
 		if _, err := spdkClient.BdevNvmeResetController(controllerName); err != nil {
-			return errors.Wrapf(err, "failed to reset nvme controller %s before EC resize", controllerName)
+			return errors.Wrapf(err, "failed to reset nvme controller %s for shard %s before EC resize", controllerName, shardName)
 		}
 	}
 
@@ -1373,7 +1447,7 @@ func (sg *ShardGroup) SnapshotPurge(spdkClient *spdkclient.Client) error {
 //     the slot.
 //   - newAddress: the NVMe-oF address of the new shard.
 //   - newLocalShard: the new shard if it runs in this SPDK process, otherwise
-//     nil. It is recorded on the slot's endpoint.
+//     nil. A local shard is attached directly, not through newAddress.
 func (sg *ShardGroup) ShardReplace(spdkClient *spdkclient.Client, shardName, newAddress string, newLocalShard *Shard) (slotState string, err error) {
 	sg.Lock()
 	defer sg.Unlock()
@@ -1387,10 +1461,16 @@ func (sg *ShardGroup) ShardReplace(spdkClient *spdkclient.Client, shardName, new
 		return "", grpcstatus.Errorf(grpccodes.NotFound, "shard %s not found in shardgroup %s", shardName, sg.Name)
 	}
 
-	// Release whatever still backs the FAILED slot. Best-effort; the
-	// controller is usually already gone.
-	if err := sg.detachShardBaseBdev(spdkClient, currentEndpoint); err != nil {
-		sg.log.WithError(err).Warnf("Pre-replace detach of shard %s failed; continuing", shardName)
+	// Remote shard: detach the NVMe-oF controller that backs the FAILED
+	// slot. The controller is usually already gone. A failure is logged and
+	// does not stop the replace.
+	//
+	// Local shard: there is no controller to detach. The shard is exposed
+	// again after the replace succeeds.
+	if currentEndpoint.LocalShard == nil {
+		if err := sg.detachShardBaseBdev(spdkClient, currentEndpoint); err != nil {
+			sg.log.WithError(err).Warnf("Pre-replace detach of shard %s failed; continuing", shardName)
+		}
 	}
 
 	// Attach the replacement shard as a base bdev.
@@ -1400,9 +1480,19 @@ func (sg *ShardGroup) ShardReplace(spdkClient *spdkclient.Client, shardName, new
 		return "", errors.Wrapf(err, "failed to attach replacement for shard %s", shardName)
 	}
 
+	// A slot can be replaced by the local shard it already uses. That shard
+	// is not exposed afterwards: on success bdev_ec uses it again, and on
+	// failure bdev_ec may still have it open.
+	sameLocalShard := currentEndpoint.LocalShard != nil && currentEndpoint.LocalShard == replacementEndpoint.LocalShard
+
 	// Point the EC slot at the new base bdev.
-	resp, err := spdkClient.BdevEcReplaceBaseBdev(sg.EcBdevName, replacementEndpoint.SlotIndex, bdevName)
+	resp, err := shardGroupReplaceEcBaseBdev(spdkClient, sg.EcBdevName, replacementEndpoint.SlotIndex, bdevName)
 	if err != nil {
+		if replacementEndpoint.LocalShard != nil && !sameLocalShard {
+			if exposeErr := replacementEndpoint.LocalShard.StartExposeAfterLocalDetach(spdkClient); exposeErr != nil {
+				sg.log.WithError(exposeErr).Warnf("Failed to expose replacement shard %s again after a failed replace", shardName)
+			}
+		}
 		return "", errors.Wrapf(err, "failed to replace base bdev at slot %d for shardgroup %s", replacementEndpoint.SlotIndex, sg.Name)
 	}
 
@@ -1410,7 +1500,15 @@ func (sg *ShardGroup) ShardReplace(spdkClient *spdkclient.Client, shardName, new
 	// matches the shard bdev_ec is serving.
 	sg.Shards[shardName] = replacementEndpoint
 
-	sg.log.Infof("Replaced shard %s at slot %d with %s; slot state=%s", shardName, replacementEndpoint.SlotIndex, newAddress, resp.State)
+	// The old shard was local and the slot now uses a different shard.
+	// bdev_ec has closed the old shard, so expose it again.
+	if currentEndpoint.LocalShard != nil && !sameLocalShard {
+		if exposeErr := currentEndpoint.LocalShard.StartExposeAfterLocalDetach(spdkClient); exposeErr != nil {
+			sg.log.WithError(exposeErr).Warnf("Failed to expose replaced local shard %s again", shardName)
+		}
+	}
+
+	sg.log.Infof("Replaced shard %s at slot %d; the slot now uses base bdev %s and is in state %s", shardName, replacementEndpoint.SlotIndex, bdevName, resp.State)
 	return string(resp.State), nil
 }
 
