@@ -3812,7 +3812,7 @@ func (e *Engine) ValidateAndUpdate(spdkClient *spdkclient.Client) (err error) {
 		return err
 	}
 
-	if err := e.validateAndMaybeAdjustSpecSizeNoLock(bdevRaid); err != nil {
+	if err := e.validateAndMaybeAdjustSpecSizeNoLock(bdevRaid, &updateRequired); err != nil {
 		return err
 	}
 
@@ -3883,7 +3883,7 @@ func (e *Engine) getRaidBdevNoLock(bdevMap map[string]*spdktypes.BdevInfo) (*spd
 	return bdevRaid, nil
 }
 
-func (e *Engine) validateAndMaybeAdjustSpecSizeNoLock(bdevRaid *spdktypes.BdevInfo) error {
+func (e *Engine) validateAndMaybeAdjustSpecSizeNoLock(bdevRaid *spdktypes.BdevInfo, updateRequired *bool) error {
 	bdevRaidSize := bdevRaid.NumBlocks * uint64(bdevRaid.BlockSize)
 
 	if e.SpecSize > bdevRaidSize {
@@ -3903,11 +3903,38 @@ func (e *Engine) validateAndMaybeAdjustSpecSizeNoLock(bdevRaid *spdktypes.BdevIn
 	}
 
 	if e.SpecSize < bdevRaidSize {
-		// should not happen
-		return fmt.Errorf("engine spec size %d is smaller than actual raid bdev size %d for engine %s", e.SpecSize, bdevRaidSize, e.Name)
+		// The engine resizes these backends itself, so nothing else should
+		// have grown the raid bdev.
+		if !e.backendsResizedBeforeEngineExpandNoLock() {
+			return fmt.Errorf("engine spec size %d is smaller than actual raid bdev size %d for engine %s", e.SpecSize, bdevRaidSize, e.Name)
+		}
+
+		// The backends were resized before EngineExpand was called, and the
+		// raid bdev grew with them. Record the new size. EngineExpand then
+		// finds the engine at the requested size and returns without an
+		// update, so the update for the new size is sent from here.
+		e.log.Infof("Raid bdev of engine %s grew from spec size %d to %d before EngineExpand was called, recording the new size", e.Name, e.SpecSize, bdevRaidSize)
+		e.SpecSize = bdevRaidSize
+		*updateRequired = true
+		return nil
 	}
 
 	return nil
+}
+
+// backendsResizedBeforeEngineExpandNoLock reports whether every backend is
+// resized before EngineExpand is called. The caller must hold the engine
+// lock.
+func (e *Engine) backendsResizedBeforeEngineExpandNoLock() bool {
+	if len(e.backends) == 0 {
+		return false
+	}
+	for _, u := range e.backends {
+		if !u.ResizedBeforeEngineExpand() {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Engine) validateReplicaStatusMapNoLock(bdevMap map[string]*spdktypes.BdevInfo, updateRequired *bool) bool {
@@ -3930,9 +3957,9 @@ func (e *Engine) validateReplicaStatusMapNoLock(bdevMap map[string]*spdktypes.Bd
 
 		if replicaStatus.Mode() != types.ModeERR {
 			e.log.Debugf("Engine validating replica %s with bdev name %s and address %s during ValidateAndUpdate", replicaName, replicaStatus.BdevName(), replicaStatus.Address())
-			mode, err := e.validateAndUpdateReplicaNvme(replicaName, bdevMap[replicaStatus.BdevName()])
+			mode, err := e.validateAndUpdateReplicaBdev(replicaName, bdevMap[replicaStatus.BdevName()])
 			if err != nil {
-				e.log.WithError(err).Errorf("Engine found valid NVMe for replica %v, will update the mode from %s to ERR during ValidateAndUpdate", replicaName, replicaStatus.Mode())
+				e.log.WithError(err).Errorf("Engine failed to validate the bdev of replica %v, will update the mode from %s to ERR during ValidateAndUpdate", replicaName, replicaStatus.Mode())
 				replicaStatus.SetMode(types.ModeERR)
 				*updateRequired = true
 			} else if replicaStatus.Mode() != mode {
@@ -4216,13 +4243,30 @@ func normalizeAncestorNameForLog(e *Engine, name string) string {
 	return backingImageName
 }
 
-func (e *Engine) validateAndUpdateReplicaNvme(replicaName string, bdev *spdktypes.BdevInfo) (types.Mode, error) {
+func (e *Engine) validateAndUpdateReplicaBdev(replicaName string, bdev *spdktypes.BdevInfo) (types.Mode, error) {
 	if bdev == nil {
 		return types.ModeERR, fmt.Errorf("cannot find a bdev for replica %s", replicaName)
 	}
 
+	replicaStatus := e.backends[replicaName]
 	if err := validateReplicaBdevSize(e, replicaName, bdev); err != nil {
-		return types.ModeERR, err
+		// A backend that is resized before EngineExpand can be larger than
+		// the engine for a moment: SPDK records the new lvol size before it
+		// tells the raid bdev, which then grows. Keep the mode, and let the
+		// next ValidateAndUpdate record the new size from the raid bdev.
+		if !replicaStatus.ResizedBeforeEngineExpand() || bdev.NumBlocks*uint64(bdev.BlockSize) < e.SpecSize {
+			return types.ModeERR, err
+		}
+		e.log.WithError(err).Debugf("Backend %s is larger than the engine; waiting for the raid bdev to grow", replicaName)
+	}
+
+	// A local base bdev is the head lvol itself, so there is no NVMe
+	// controller for the checks below to look at.
+	if replicaStatus.LocalBdevName() != "" {
+		if err := validateLocalLvolBdev(replicaName, replicaStatus.LocalBdevName(), bdev); err != nil {
+			return types.ModeERR, err
+		}
+		return replicaStatus.Mode(), nil
 	}
 
 	nvmeInfo, err := validateAndGetSingleNvmeInfo(replicaName, bdev)
@@ -4233,7 +4277,6 @@ func (e *Engine) validateAndUpdateReplicaNvme(replicaName string, bdev *spdktype
 		return types.ModeERR, err
 	}
 
-	replicaStatus := e.backends[replicaName]
 	if err := validateReplicaAddress(replicaName, bdev.Name, replicaStatus.Address(), nvmeInfo); err != nil {
 		return types.ModeERR, err
 	}
@@ -4276,6 +4319,24 @@ func validateReplicaBdevSize(e *Engine, replicaName string, bdev *spdktypes.Bdev
 		return fmt.Errorf(
 			"found mismatching between replica bdev %s spec size %d and the engine %s spec size %d during replica %s mode validation",
 			bdev.Name, bdevSpecSize, e.Name, e.SpecSize, replicaName,
+		)
+	}
+	return nil
+}
+
+// validateLocalLvolBdev checks that a local base bdev is an lvol and that
+// it carries the alias the backend was attached with.
+func validateLocalLvolBdev(replicaName, localBdevName string, bdev *spdktypes.BdevInfo) error {
+	if spdktypes.GetBdevType(bdev) != spdktypes.BdevTypeLvol {
+		return fmt.Errorf(
+			"found bdev type %v rather than %v for local base bdev %s during replica %s mode validation",
+			spdktypes.GetBdevType(bdev), spdktypes.BdevTypeLvol, localBdevName, replicaName,
+		)
+	}
+	if bdev.Name != localBdevName && !slices.Contains(bdev.Aliases, localBdevName) {
+		return fmt.Errorf(
+			"found lvol bdev %s (aliases %v) rather than the expected local base bdev %s during replica %s mode validation",
+			bdev.Name, bdev.Aliases, localBdevName, replicaName,
 		)
 	}
 	return nil

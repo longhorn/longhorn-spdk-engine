@@ -17,8 +17,11 @@ type fakeBackend struct {
 	name          string
 	address       string
 	localBdevName string // tests assign this to make the fake act as a local backend
-	mode          types.Mode
-	bdevName      string
+	// tests set this to make the fake act as a backend that is resized
+	// before EngineExpand, like a ShardGroup
+	resizedBeforeEngineExpand bool
+	mode                      types.Mode
+	bdevName                  string
 
 	// Preset Get response; ViewErr (if set) is returned instead of View.
 	View    *BackendView
@@ -71,6 +74,8 @@ func newFakeBackend(name, address string) *fakeBackend {
 func (u *fakeBackend) Name() string { return u.name }
 
 func (u *fakeBackend) LocalBdevName() string { return u.localBdevName }
+
+func (u *fakeBackend) ResizedBeforeEngineExpand() bool { return u.resizedBeforeEngineExpand }
 
 func (u *fakeBackend) Address() string {
 	u.mu.RLock()

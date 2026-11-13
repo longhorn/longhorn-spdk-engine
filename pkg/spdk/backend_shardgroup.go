@@ -60,6 +60,12 @@ func (u *shardGroupBackend) Name() string { return u.name }
 
 func (u *shardGroupBackend) LocalBdevName() string { return u.localBdevName }
 
+// ResizedBeforeEngineExpand returns true. The manager calls ShardGroupExpand
+// before EngineExpand, and a raid bdev on a local head lvol grows with the
+// lvol, so the raid bdev can be larger than the engine's recorded size when
+// EngineExpand arrives.
+func (u *shardGroupBackend) ResizedBeforeEngineExpand() bool { return true }
+
 func (u *shardGroupBackend) Address() string {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
