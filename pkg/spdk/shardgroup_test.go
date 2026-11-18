@@ -100,6 +100,64 @@ func (s *TestSuite) TestCopyEcCountersFromBdevInfoZeroValues(c *C) {
 	c.Assert(status.FullStripeWrites, Equals, uint64(0))
 }
 
+// TestCopyEcHealthFromBdevInfo verifies that a failed slot and the rebuild
+// progress reach the proto response. The controller only marks a shard failed
+// when it sees the slot state here.
+func (s *TestSuite) TestCopyEcHealthFromBdevInfo(c *C) {
+	fmt.Println("Testing copyEcHealthFromBdevInfo maps EC state, rebuild progress and slot states")
+
+	info := &spdktypes.BdevEcInfo{
+		State:             spdktypes.BdevEcStateDegraded,
+		RebuildInProgress: true,
+		RebuildProgress: &spdktypes.BdevEcRebuildProgress{
+			CurrentSlot:     2,
+			CurrentStripe:   30,
+			NumStripes:      100,
+			StripesRebuilt:  25,
+			SlotsToRebuild:  1,
+			PercentComplete: 24,
+		},
+		BaseBdevs: []spdktypes.EcBaseBdev{
+			{Slot: 0, Role: spdktypes.BdevEcSlotRoleData, State: spdktypes.BdevEcSlotStateNormal, Name: "shard-0n1"},
+			{Slot: 1, Role: spdktypes.BdevEcSlotRoleData, State: spdktypes.BdevEcSlotStateFailed, Name: "<failed>"},
+			{Slot: 2, Role: spdktypes.BdevEcSlotRoleParity, State: spdktypes.BdevEcSlotStateReplacing, Name: "shard-2n1"},
+		},
+	}
+
+	status := &spdkrpc.EcStatus{}
+	copyEcHealthFromBdevInfo(status, info)
+
+	c.Assert(status.State, Equals, spdkrpc.EcState_EC_STATE_DEGRADED)
+	c.Assert(status.RebuildInProgress, Equals, true)
+	c.Assert(status.RebuildProgress, NotNil)
+	c.Assert(status.RebuildProgress.CurrentSlot, Equals, uint32(2))
+	c.Assert(status.RebuildProgress.CurrentStripe, Equals, uint64(30))
+	c.Assert(status.RebuildProgress.NumStripes, Equals, uint64(100))
+	c.Assert(status.RebuildProgress.StripesRebuilt, Equals, uint64(25))
+	c.Assert(status.RebuildProgress.SlotsToRebuild, Equals, uint32(1))
+	c.Assert(status.RebuildProgress.PercentComplete, Equals, uint32(24))
+	c.Assert(status.Slots, HasLen, 3)
+
+	c.Assert(status.Slots[0].SlotIndex, Equals, uint32(0))
+	c.Assert(status.Slots[0].Role, Equals, spdkrpc.EcSlotRole_EC_SLOT_ROLE_DATA)
+	c.Assert(status.Slots[0].State, Equals, spdkrpc.EcSlotState_EC_SLOT_STATE_NORMAL)
+	c.Assert(status.Slots[0].BdevName, Equals, "shard-0n1")
+
+	c.Assert(status.Slots[1].SlotIndex, Equals, uint32(1))
+	c.Assert(status.Slots[1].Role, Equals, spdkrpc.EcSlotRole_EC_SLOT_ROLE_DATA)
+	c.Assert(status.Slots[1].State, Equals, spdkrpc.EcSlotState_EC_SLOT_STATE_FAILED)
+
+	c.Assert(status.Slots[2].SlotIndex, Equals, uint32(2))
+	c.Assert(status.Slots[2].Role, Equals, spdkrpc.EcSlotRole_EC_SLOT_ROLE_PARITY)
+	c.Assert(status.Slots[2].State, Equals, spdkrpc.EcSlotState_EC_SLOT_STATE_REPLACING)
+
+	// SPDK returns no progress when no rebuild is running.
+	status = &spdkrpc.EcStatus{}
+	copyEcHealthFromBdevInfo(status, &spdktypes.BdevEcInfo{State: spdktypes.BdevEcStateOnline})
+	c.Assert(status.RebuildInProgress, Equals, false)
+	c.Assert(status.RebuildProgress, IsNil)
+}
+
 // TestEcUsableFitsSpecBoundary pins the exact equality boundary of the
 // create-time capacity guard: usable == spec must pass (zero slack is the
 // correctly-provisioned case), and any shortfall must fail.
