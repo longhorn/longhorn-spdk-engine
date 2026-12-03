@@ -535,6 +535,64 @@ func (s *TestSuite) TestEngineFrontendCreateRegistersNewFrontend(c *C) {
 	c.Assert(ef.VolumeName, Equals, "vol-a")
 }
 
+func (s *TestSuite) TestEngineFrontendCreateSetsInitiatorNetworkFromServerMode(c *C) {
+	fmt.Println("Testing EngineFrontendCreate connects from the host network only on an initiator-only server")
+
+	defer setTestPodIP(c)()
+
+	for _, initiatorOnly := range []bool{false, true} {
+		srv := &Server{
+			engineFrontendMap: map[string]*EngineFrontend{},
+			volumeHostLocks:   map[string]*volumeHostLockEntry{},
+			updateChs: map[lhtypes.InstanceType]chan interface{}{
+				lhtypes.InstanceTypeEngineFrontend: make(chan interface{}, 1),
+			},
+			initiatorOnly: initiatorOnly,
+		}
+
+		_, err := srv.EngineFrontendCreate(context.Background(), &spdkrpc.EngineFrontendCreateRequest{
+			Name:          "ef-test",
+			EngineName:    "engine-a",
+			VolumeName:    "vol-a",
+			Frontend:      lhtypes.FrontendSPDKTCPNvmf,
+			SpecSize:      1024,
+			TargetAddress: "10.0.0.9:20001",
+		})
+		c.Assert(err, IsNil)
+
+		srv.RLock()
+		ef := srv.engineFrontendMap["ef-test"]
+		srv.RUnlock()
+		c.Assert(ef, NotNil)
+		c.Assert(ef.initiatorHostNetwork, Equals, initiatorOnly)
+	}
+}
+
+func (s *TestSuite) TestEngineFrontendCreateRequiresTargetAddressOnInitiatorOnlyServer(c *C) {
+	fmt.Println("Testing EngineFrontendCreate rejects an empty target address on an initiator-only server")
+
+	defer setTestPodIP(c)()
+
+	srv := &Server{
+		engineFrontendMap: map[string]*EngineFrontend{},
+		volumeHostLocks:   map[string]*volumeHostLockEntry{},
+		updateChs: map[lhtypes.InstanceType]chan interface{}{
+			lhtypes.InstanceTypeEngineFrontend: make(chan interface{}, 1),
+		},
+		initiatorOnly: true,
+	}
+
+	_, err := srv.EngineFrontendCreate(context.Background(), &spdkrpc.EngineFrontendCreateRequest{
+		Name:       "ef-test",
+		EngineName: "engine-a",
+		VolumeName: "vol-a",
+		Frontend:   lhtypes.FrontendEmpty,
+		SpecSize:   1024,
+	})
+	c.Assert(grpcstatus.Code(err), Equals, grpccodes.InvalidArgument)
+	c.Assert(srv.engineFrontendMap, HasLen, 0)
+}
+
 func (s *TestSuite) TestEngineFrontendCreateReturnsAlreadyExistsForDuplicate(c *C) {
 	fmt.Println("Testing EngineFrontendCreate returns AlreadyExists for duplicate name")
 

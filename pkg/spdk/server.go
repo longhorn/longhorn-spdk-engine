@@ -136,6 +136,10 @@ type Server struct {
 	// (e.g. /var/lib/longhorn). If empty, persistence is disabled.
 	metadataDir string
 
+	// initiatorOnly is set for the server of an initiator-only instance manager, which hosts engine
+	// frontends whose engines run on other nodes.
+	initiatorOnly bool
+
 	newServiceClient ServiceClientFactory
 }
 
@@ -154,7 +158,19 @@ func validateAddressFamily(address string, configured commonnet.IPFamily) error 
 	return nil
 }
 
-func NewServer(ctx context.Context, portStart, portEnd int32, ipFamily commonnet.IPFamily, newServiceClient ServiceClientFactory) (*Server, error) {
+// ServerOption changes how NewServer sets up the server.
+type ServerOption func(*Server)
+
+// WithInitiatorOnly sets up the server for an initiator-only instance manager: its engine frontends
+// connect to their targets from the host network namespace, so the connections do not go away with
+// the instance manager pod.
+func WithInitiatorOnly() ServerOption {
+	return func(s *Server) {
+		s.initiatorOnly = true
+	}
+}
+
+func NewServer(ctx context.Context, portStart, portEnd int32, ipFamily commonnet.IPFamily, newServiceClient ServiceClientFactory, opts ...ServerOption) (*Server, error) {
 	var err error
 	ipFamily, err = commonnet.ParseIPFamily(string(ipFamily))
 	if err != nil {
@@ -225,6 +241,9 @@ func NewServer(ctx context.Context, portStart, portEnd int32, ipFamily commonnet
 
 		metadataDir:      types.MetadataDir,
 		newServiceClient: newServiceClient,
+	}
+	for _, opt := range opts {
+		opt(s)
 	}
 	s.hotplugActive.Store(true)
 
@@ -1299,6 +1318,7 @@ func (s *Server) recoverEngineFrontends(ctx context.Context) {
 			record.Frontend, record.SpecSize, 0, 0, s.updateChs[types.InstanceTypeEngineFrontend], s.newServiceClient)
 		ef.NvmeTcpFrontend.NrIoQueues = record.NrIoQueues
 		ef.metadataDir = s.metadataDir
+		ef.initiatorHostNetwork = s.initiatorOnly
 		ef.VolumeNQN = record.VolumeNQN
 		ef.VolumeNGUID = record.VolumeNGUID
 		ef.ActivePath = record.ActivePath

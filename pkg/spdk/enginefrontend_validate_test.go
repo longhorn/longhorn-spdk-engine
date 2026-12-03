@@ -115,3 +115,19 @@ func (s *TestSuite) TestValidateNvmeTcpFrontendReportsNonTransientDeviceError(c 
 	c.Assert(ef.validateAndUpdateNvmeTcpFrontend(), ErrorMatches, ".*no such device.*")
 	c.Assert(ef.transientDeviceStateSince.IsZero(), Equals, true)
 }
+
+func (s *TestSuite) TestWrapHostNetworkErrorNamesRequirementOnlyForHostNetwork(c *C) {
+	fmt.Println("Testing a connection failure names the host network requirement only for an initiator-only frontend")
+
+	ef := NewEngineFrontend("ef-a", "engine-a", "vol-a", lhtypes.FrontendSPDKTCPBlockdev, 1024, 0, 0, make(chan interface{}, 1), nil)
+	dialErr := errors.New("connection refused")
+
+	c.Assert(ef.wrapHostNetworkError(dialErr, "10.0.0.1:2000"), Equals, dialErr)
+	c.Assert(ef.wrapHostNetworkError(nil, "10.0.0.1:2000"), IsNil)
+
+	ef.initiatorHostNetwork = true
+	err := ef.wrapHostNetworkError(dialErr, "10.0.0.1:2000")
+	c.Assert(errors.Is(err, dialErr), Equals, true)
+	c.Assert(err, ErrorMatches, ".*host network namespace.*10.0.0.1:2000.*|.*10.0.0.1:2000.*host network namespace.*")
+	c.Assert(ef.wrapHostNetworkError(nil, "10.0.0.1:2000"), IsNil)
+}
