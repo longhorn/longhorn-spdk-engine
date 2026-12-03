@@ -1156,6 +1156,9 @@ func (ef *EngineFrontend) createUblkFrontend(spdkClient *spdkclient.Client) (err
 	if ef.UblkFrontend == nil {
 		return fmt.Errorf("failed to createUblkFrontend: invalid UblkFrontend: %v", ef.UblkFrontend)
 	}
+	if spdkClient == nil {
+		return fmt.Errorf("failed to createUblkFrontend: the ublk frontend is served by spdk_tgt, which an initiator-only instance manager does not run")
+	}
 	dmDeviceIsBusy := false
 
 	ublkInfo := &initiator.UblkInfo{

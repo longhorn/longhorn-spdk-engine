@@ -136,11 +136,13 @@ type Server struct {
 	// (e.g. /var/lib/longhorn). If empty, persistence is disabled.
 	metadataDir string
 
-	// initiatorOnly is set for the server of an initiator-only instance manager, which hosts engine
-	// frontends whose engines run on other nodes.
+	// initiatorOnly is set when there is no spdk_tgt: the server hosts only engine frontends, whose
+	// engines run on other nodes.
 	initiatorOnly bool
 
 	newServiceClient ServiceClientFactory
+
+	verifyInstances func() error
 }
 
 func validateAddressFamily(address string, configured commonnet.IPFamily) error {
@@ -161,9 +163,7 @@ func validateAddressFamily(address string, configured commonnet.IPFamily) error 
 // ServerOption changes how NewServer sets up the server.
 type ServerOption func(*Server)
 
-// WithInitiatorOnly sets up the server for an initiator-only instance manager: its engine frontends
-// connect to their targets from the host network namespace, so the connections do not go away with
-// the instance manager pod.
+// WithInitiatorOnly sets up a server that hosts engine frontends only and needs no spdk_tgt.
 func WithInitiatorOnly() ServerOption {
 	return func(s *Server) {
 		s.initiatorOnly = true
@@ -181,24 +181,9 @@ func NewServer(ctx context.Context, portStart, portEnd int32, ipFamily commonnet
 		newServiceClient = GetServiceClient
 	}
 
-	cli, err := spdkclient.NewClient(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	bitmap, err := commonbitmap.NewBitmap(portStart, portEnd)
 	if err != nil {
 		return nil, err
-	}
-
-	if _, err = cli.BdevNvmeSetOptions(
-		replicaCtrlrLossTimeoutSec,
-		replicaReconnectDelaySec,
-		replicaFastIOFailTimeoutSec,
-		replicaTransportAckTimeout,
-		replicaKeepAliveTimeoutMs,
-		replicaEnableFlush); err != nil {
-		return nil, errors.Wrap(err, "failed to set NVMe options")
 	}
 
 	broadcasters := map[types.InstanceType]*broadcaster.Broadcaster{}
@@ -215,7 +200,6 @@ func NewServer(ctx context.Context, portStart, portEnd int32, ipFamily commonnet
 
 		hotplugActive: atomic.Bool{},
 
-		spdkClient:    cli,
 		portAllocator: bitmap,
 		ipFamily:      ipFamily,
 
@@ -244,6 +228,12 @@ func NewServer(ctx context.Context, portStart, portEnd int32, ipFamily commonnet
 	}
 	for _, opt := range opts {
 		opt(s)
+	}
+	s.verifyInstances = s.verify
+	if s.initiatorOnly {
+		s.verifyInstances = s.verifyEngineFrontends
+	} else if err := s.startTargetService(); err != nil {
+		return nil, err
 	}
 	s.hotplugActive.Store(true)
 
@@ -282,6 +272,26 @@ func NewServer(ctx context.Context, portStart, portEnd int32, ipFamily commonnet
 	return s, nil
 }
 
+func (s *Server) startTargetService() error {
+	cli, err := spdkclient.NewClient(s.ctx)
+	if err != nil {
+		return err
+	}
+
+	if _, err = cli.BdevNvmeSetOptions(
+		replicaCtrlrLossTimeoutSec,
+		replicaReconnectDelaySec,
+		replicaFastIOFailTimeoutSec,
+		replicaTransportAckTimeout,
+		replicaKeepAliveTimeoutMs,
+		replicaEnableFlush); err != nil {
+		return errors.Wrap(err, "failed to set NVMe options")
+	}
+
+	s.spdkClient = cli
+	return nil
+}
+
 func (s *Server) monitoring() {
 	ticker := time.NewTicker(MonitorInterval)
 	defer ticker.Stop()
@@ -293,7 +303,7 @@ func (s *Server) monitoring() {
 			logrus.Info("spdk gRPC server: stopped monitoring replicas due to the context done")
 			done = true
 		case <-ticker.C:
-			err := s.verify()
+			err := s.verifyInstances()
 			if err == nil {
 				break
 			}
@@ -391,6 +401,21 @@ func (s *Server) verify() (err error) {
 	}
 
 	return s.syncVerifiedObjects(state)
+}
+
+func (s *Server) verifyEngineFrontends() error {
+	s.RLock()
+	efs := make([]*EngineFrontend, 0, len(s.engineFrontendMap))
+	for _, ef := range s.engineFrontendMap {
+		efs = append(efs, ef)
+	}
+	s.RUnlock()
+
+	for _, ef := range efs {
+		// The engine frontend records a failed verification in its own state.
+		_ = ef.ValidateAndUpdate(nil)
+	}
+	return nil
 }
 
 func (s *Server) applyVerifiedState(state *verifyState) bool {
