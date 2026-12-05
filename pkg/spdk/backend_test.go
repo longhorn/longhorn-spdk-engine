@@ -3,10 +3,12 @@ package spdk
 import (
 	"fmt"
 
-	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
-	"github.com/longhorn/types/pkg/generated/spdkrpc"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
+
+	"github.com/longhorn/types/pkg/generated/spdkrpc"
+
+	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
 
 	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
 

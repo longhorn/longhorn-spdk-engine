@@ -16,9 +16,9 @@ import (
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 
-	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
-
 	"github.com/longhorn/types/pkg/generated/spdkrpc"
+
+	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
 
 	"github.com/longhorn/longhorn-spdk-engine/pkg/client"
 
