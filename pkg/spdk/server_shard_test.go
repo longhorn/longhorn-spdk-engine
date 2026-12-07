@@ -4,11 +4,15 @@ import (
 	"context"
 	"fmt"
 
+	. "gopkg.in/check.v1"
+
 	"github.com/longhorn/types/pkg/generated/spdkrpc"
 
-	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
+	commonnet "github.com/longhorn/go-common-libs/net"
+	spdkclient "github.com/longhorn/go-spdk-helper/pkg/spdk/client"
+	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
 
-	. "gopkg.in/check.v1"
+	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
 )
 
 // newDetachableShard builds a non-exposed, port-less shard so Shard.Delete with
@@ -162,4 +166,36 @@ func (s *TestSuite) TestServerShardDeleteAbsentShardDoesNotBumpGeneration(c *C) 
 	})
 	c.Assert(err, IsNil)
 	c.Assert(srv.shardMapGen, Equals, genBefore)
+}
+
+// A new shard must get the IP family of the server. The lvstore lookup hook
+// replaces the SPDK call of isLvsExist.
+func (s *TestSuite) TestGetOrCreateShardUsesServerIPFamily(c *C) {
+	fmt.Println("Testing Server.getOrCreateShard gives the server IP family to a new shard")
+
+	origGetLvstore := serverBdevLvolGetLvstore
+	defer func() { serverBdevLvolGetLvstore = origGetLvstore }()
+	serverBdevLvolGetLvstore = func(cli *spdkclient.Client, lvsName, uuid string) ([]spdktypes.LvstoreInfo, error) {
+		return []spdktypes.LvstoreInfo{{Name: "lvs-a", UUID: "lvs-uuid-a"}}, nil
+	}
+
+	serverFamily := commonnet.IPFamilyIPv6
+	srv := &Server{
+		ipFamily: serverFamily,
+		shardMap: map[string]*Shard{},
+		updateChs: map[lhtypes.InstanceType]chan interface{}{
+			lhtypes.InstanceTypeShard: make(chan interface{}, 1),
+		},
+	}
+
+	shard, err := srv.getOrCreateShard(&spdkrpc.ShardCreateRequest{
+		VolumeName: "vol-a",
+		SlotIndex:  0,
+		SizeBytes:  100 * 1024 * 1024,
+		LvsName:    "lvs-a",
+		LvsUuid:    "lvs-uuid-a",
+	})
+	c.Assert(err, IsNil)
+	c.Assert(shard, NotNil)
+	c.Assert(shard.ipFamily, Equals, serverFamily)
 }

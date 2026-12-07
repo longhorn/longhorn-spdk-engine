@@ -8,13 +8,14 @@ import (
 
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
+	. "gopkg.in/check.v1"
 
 	"github.com/longhorn/go-spdk-helper/pkg/initiator"
 	"github.com/longhorn/types/pkg/generated/spdkrpc"
 
-	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
+	commonnet "github.com/longhorn/go-common-libs/net"
 
-	. "gopkg.in/check.v1"
+	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
 )
 
 func (s *TestSuite) TestServerEngineReplicaListEmptyForShardedEngine(c *C) {
@@ -53,6 +54,8 @@ func (s *TestSuite) TestServerEngineReplicaListNotFound(c *C) {
 
 func (s *TestSuite) TestRestoreFrontendBlocksRestoreAndFrontendCreate(c *C) {
 	fmt.Println("Testing a registered restore frontend rejects a new restore and an engine frontend create, and the rejection carries the teardown error once the teardown has given up")
+
+	defer setTestPodIP(c)()
 
 	e := NewEngine("engine-a", "vol-a", lhtypes.FrontendEmpty, 10, make(chan interface{}, 1), defaultTestSnapshotMaxCount, nil)
 	prevEF := NewEngineFrontend("engine-a-restore", "engine-a", "vol-a", lhtypes.FrontendSPDKTCPBlockdev, 1024, 0, 0, make(chan interface{}, 2), nil)
@@ -381,4 +384,35 @@ func (s *TestSuite) TestServerEngineSnapshotHashStatusUnimplementedForShardedEng
 	})
 	c.Assert(err, NotNil)
 	c.Assert(grpcstatus.Code(err), Equals, grpccodes.Unimplemented)
+}
+
+// TestEngineCreateUsesServerIPFamily makes sure that Server.EngineCreate gives
+// the IP family of the server to the engine that it creates. The request has
+// an unsupported data layout, so EngineCreate returns after it adds the engine
+// to engineMap and before Engine.Create calls SPDK.
+func (s *TestSuite) TestEngineCreateUsesServerIPFamily(c *C) {
+	fmt.Println("Testing Server.EngineCreate gives the server IP family to a new engine")
+
+	serverFamily := commonnet.IPFamilyIPv6
+	srv := &Server{
+		ipFamily:  serverFamily,
+		engineMap: map[string]*Engine{},
+		updateChs: map[lhtypes.InstanceType]chan interface{}{
+			lhtypes.InstanceTypeEngine: make(chan interface{}, 1),
+		},
+	}
+
+	_, err := srv.EngineCreate(context.Background(), &spdkrpc.EngineCreateRequest{
+		Name:           "engine-a",
+		VolumeName:     "vol-a",
+		SpecSize:       10,
+		Frontend:       lhtypes.FrontendEmpty,
+		DataLayoutType: spdkrpc.DataLayoutType(-1),
+	})
+	c.Assert(err, NotNil)
+	c.Assert(grpcstatus.Code(err), Equals, grpccodes.InvalidArgument)
+
+	e := srv.engineMap["engine-a"]
+	c.Assert(e, NotNil)
+	c.Assert(e.ipFamily, Equals, serverFamily)
 }
