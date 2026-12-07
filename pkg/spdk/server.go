@@ -513,6 +513,46 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 	}
 	lvsUUIDNameMap := buildLvsUUIDNameMap(lvsList)
 
+	s.addUncachedLvolObjects(state, bdevLvolMap, lvsUUIDNameMap)
+
+	// Remove replicas from the cache if their lvol bdevs are gone.
+	for replicaName, r := range state.replicaMap {
+		// Try the best to avoid eliminating broken replicas or rebuilding replicas
+		if bdevLvolMap[r.Name] == nil {
+			if r.IsRebuilding() {
+				continue
+			}
+			noReplicaLvol := true
+			for lvolName := range bdevLvolMap {
+				if IsReplicaLvol(r.Name, lvolName) {
+					noReplicaLvol = false
+					break
+				}
+			}
+			if noReplicaLvol {
+				delete(state.replicaMap, replicaName)
+				delete(state.replicaMapForSync, replicaName)
+			}
+		}
+	}
+
+	// Remove shards from the cache if their lvol bdevs are gone.
+	for shardName, shard := range state.shardMap {
+		if bdevLvolMap[shard.LvolName] == nil {
+			delete(state.shardMap, shardName)
+			delete(state.shardMapForSync, shardName)
+		}
+	}
+
+	return nil
+}
+
+// addUncachedLvolObjects creates the cache records of the lvol bdevs in
+// bdevLvolMap that have no record in state yet: replicas, shards, and backing
+// images. lvsUUIDNameMap maps an lvstore UUID to its name. The caller reads
+// both maps from SPDK, so this function can be tested without an SPDK socket.
+// Only backing image lvols use state.spdkClient here.
+func (s *Server) addUncachedLvolObjects(state *verifyState, bdevLvolMap map[string]*spdktypes.BdevInfo, lvsUUIDNameMap map[string]string) {
 	// Detect if the lvol bdev is an uncached replica or backing image.
 	for lvolName, bdevLvol := range bdevLvolMap {
 		if bdevLvol.DriverSpecific.Lvol.Snapshot && !types.IsBackingImageSnapLvolName(lvolName) {
@@ -600,37 +640,6 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 			logrus.Infof("Detected one possible existing shard %s(%s) with lvstore %s(%s), spec size %d", bdevLvol.Aliases[0], bdevLvol.UUID, lvsUUIDNameMap[lvsUUID], lvsUUID, specSize)
 		}
 	}
-
-	// Remove replicas from the cache if their lvol bdevs are gone.
-	for replicaName, r := range state.replicaMap {
-		// Try the best to avoid eliminating broken replicas or rebuilding replicas
-		if bdevLvolMap[r.Name] == nil {
-			if r.IsRebuilding() {
-				continue
-			}
-			noReplicaLvol := true
-			for lvolName := range bdevLvolMap {
-				if IsReplicaLvol(r.Name, lvolName) {
-					noReplicaLvol = false
-					break
-				}
-			}
-			if noReplicaLvol {
-				delete(state.replicaMap, replicaName)
-				delete(state.replicaMapForSync, replicaName)
-			}
-		}
-	}
-
-	// Remove shards from the cache if their lvol bdevs are gone.
-	for shardName, shard := range state.shardMap {
-		if bdevLvolMap[shard.LvolName] == nil {
-			delete(state.shardMap, shardName)
-			delete(state.shardMapForSync, shardName)
-		}
-	}
-
-	return nil
 }
 
 func (s *Server) syncVerifiedObjects(state *verifyState) error {

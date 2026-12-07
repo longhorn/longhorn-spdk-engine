@@ -112,3 +112,71 @@ func (s *TestSuite) TestNewReplicaUsesServerIPFamily(c *C) {
 	c.Assert(replica, NotNil)
 	c.Assert(replica.ipFamily, Equals, serverFamily)
 }
+
+// TestAddUncachedLvolObjects makes sure that the verify loop gives the
+// server's IP family to the replicas and shards that it creates from lvols
+// with no cache record. The public NewReplica and NewShard constructors use
+// the unspecified family, so this test fails if the loop calls them.
+func (s *TestSuite) TestAddUncachedLvolObjects(c *C) {
+	serverFamily := commonnet.IPFamilyIPv6
+	const (
+		lvsName     = "disk"
+		lvsUUID     = "disk-uuid"
+		replicaName = "volume-r-0123abcd"
+		volumeName  = "volume"
+		slotIndex   = uint32(0)
+	)
+	shardLvolName := GetShardLvolName(volumeName, slotIndex)
+	shardName := GetShardName(volumeName, slotIndex)
+
+	newLvolBdev := func(lvolName string) *spdktypes.BdevInfo {
+		return &spdktypes.BdevInfo{
+			BdevInfoBasic: spdktypes.BdevInfoBasic{
+				Name:      lvolName + "-bdev-uuid",
+				Aliases:   []string{spdktypes.GetLvolAlias(lvsName, lvolName)},
+				BlockSize: 512,
+				NumBlocks: 2048,
+				UUID:      lvolName + "-bdev-uuid",
+			},
+			DriverSpecific: &spdktypes.BdevDriverSpecific{
+				Lvol: &spdktypes.BdevDriverSpecificLvol{LvolStoreUUID: lvsUUID},
+			},
+		}
+	}
+	bdevLvolMap := map[string]*spdktypes.BdevInfo{
+		replicaName:   newLvolBdev(replicaName),
+		shardLvolName: newLvolBdev(shardLvolName),
+	}
+	lvsUUIDNameMap := map[string]string{lvsUUID: lvsName}
+
+	server := &Server{
+		ctx:      context.Background(),
+		ipFamily: serverFamily,
+		updateChs: map[types.InstanceType]chan interface{}{
+			types.InstanceTypeReplica: make(chan interface{}, 1),
+			types.InstanceTypeShard:   make(chan interface{}, 1),
+		},
+	}
+	// spdkClient stays nil: replica and shard lvols must not cause SPDK calls.
+	state := &verifyState{
+		replicaMap:        map[string]*Replica{},
+		replicaMapForSync: map[string]*Replica{},
+		shardMap:          map[string]*Shard{},
+		shardMapForSync:   map[string]*Shard{},
+		backingImageMap:   map[string]*BackingImage{},
+	}
+
+	server.addUncachedLvolObjects(state, bdevLvolMap, lvsUUIDNameMap)
+
+	replica := state.replicaMap[replicaName]
+	c.Assert(replica, NotNil, Commentf("replica %q was not created; replicaMap = %v", replicaName, state.replicaMap))
+	c.Assert(replica.ipFamily, Equals, serverFamily, Commentf("unexpected rebuilt replica family"))
+	c.Assert(state.replicaMapForSync[replicaName] == replica, Equals, true,
+		Commentf("replica %q is not in replicaMapForSync", replicaName))
+
+	shard := state.shardMap[shardName]
+	c.Assert(shard, NotNil, Commentf("shard %q was not created; shardMap = %v", shardName, state.shardMap))
+	c.Assert(shard.ipFamily, Equals, serverFamily, Commentf("unexpected rebuilt shard family"))
+	c.Assert(state.shardMapForSync[shardName] == shard, Equals, true,
+		Commentf("shard %q is not in shardMapForSync", shardName))
+}
