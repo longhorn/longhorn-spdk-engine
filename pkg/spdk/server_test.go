@@ -287,7 +287,8 @@ func (s *TestSuite) TestRecoverEngineFrontendsIPFamily(c *C) {
 			origHooks := logger.ReplaceHooks(logrus.LevelHooks{})
 			defer logger.ReplaceHooks(origHooks)
 			logger.AddHook(recorder)
-			srv.recoverEngineFrontends(context.Background())
+			records, recoveryEfs := srv.registerEngineFrontendRecords()
+			srv.recoverEngineFrontends(context.Background(), records, recoveryEfs)
 		}()
 
 		c.Assert(len(recorder.messages), Equals, len(tc.wantWarnings), Commentf("test case: %s: warnings %q", name, recorder.messages))

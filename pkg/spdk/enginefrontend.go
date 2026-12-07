@@ -2608,6 +2608,13 @@ func (ef *EngineFrontend) snapshotOperation(inputSnapshotName string, snapshotOp
 		return "", errors.Wrapf(ErrSwitchOverTargetPrecondition, "engine frontend %s is switching over target", ef.Name)
 	}
 
+	// Until its recovery loads the endpoint, the frontend cannot suspend the I/O that its device still
+	// serves.
+	if snapshotOp == SnapshotOperationCreate && ef.Frontend == types.FrontendSPDKTCPBlockdev && ef.Endpoint == "" {
+		ef.Unlock()
+		return "", fmt.Errorf("cannot create snapshot %q while engine frontend %s in state %s has no endpoint to suspend", inputSnapshotName, ef.Name, ef.State)
+	}
+
 	// A frontend suspended by another operation (e.g. a replica add) may skip the
 	// filesystem sync and freeze. Reject the creation so the caller retries after it
 	// resumes, rather than resuming the frontend under that operation.

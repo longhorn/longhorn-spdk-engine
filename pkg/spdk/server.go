@@ -260,11 +260,16 @@ func NewServer(ctx context.Context, portStart, portEnd int32, ipFamily commonnet
 	// RecoverFromHost do not block on the unbuffered channel.
 	go s.broadcasting()
 
+	// Register the persisted engine frontends before the gRPC servers start,
+	// so that an engine frontend this server reports as not found is not one
+	// it is still recovering.
+	records, recoveryEfs := s.registerEngineFrontendRecords()
+
 	// Run engine frontend recovery asynchronously so that gRPC servers can
 	// start listening immediately. This prevents the liveness probe from
 	// killing the pod when recovery takes longer than the probe threshold
 	// (e.g. when persisted targets are unreachable).
-	go s.recoverEngineFrontends(ctx)
+	go s.recoverEngineFrontends(ctx, records, recoveryEfs)
 
 	// TODO: There is no need to maintain the replica map in cache when we can use one SPDK JSON API call to fetch the Lvol tree/chain info
 	go s.monitoring()
@@ -1294,22 +1299,22 @@ func (s *Server) GetReplicaStruct(name string) *Replica {
 	return s.replicaMap[name]
 }
 
-// recoverEngineFrontends loads persisted engine frontend records from disk
-// and attempts to recover them by detecting existing NVMe initiators on the host.
-// This is called during server startup to restore state after instance-manager restart.
-func (s *Server) recoverEngineFrontends(ctx context.Context) {
+// registerEngineFrontendRecords loads persisted engine frontend records from disk
+// and registers an engine frontend for each in the pending state, to be recovered by
+// recoverEngineFrontends.
+func (s *Server) registerEngineFrontendRecords() ([]*EngineFrontendRecord, map[string]*EngineFrontend) {
 	if s.metadataDir == "" {
-		return
+		return nil, nil
 	}
 
 	records, err := loadEngineFrontendRecords(s.metadataDir)
 	if err != nil {
 		logrus.WithError(err).Error("Failed to load engine frontend records for recovery")
-		return
+		return nil, nil
 	}
 
 	if len(records) == 0 {
-		return
+		return nil, nil
 	}
 
 	logrus.Infof("Recovering %d engine frontend(s) from persisted records", len(records))
@@ -1387,6 +1392,12 @@ func (s *Server) recoverEngineFrontends(ctx context.Context) {
 	}
 	s.Unlock()
 
+	return records, recoveryEfs
+}
+
+// recoverEngineFrontends attempts to recover the engine frontends registered by
+// registerEngineFrontendRecords by detecting existing NVMe initiators on the host.
+func (s *Server) recoverEngineFrontends(ctx context.Context, records []*EngineFrontendRecord, recoveryEfs map[string]*EngineFrontend) {
 	// Attempt to recover each frontend's initiator state from the host.
 	// This is done outside the server lock to avoid holding it during potentially
 	// slow NVMe device discovery operations.
