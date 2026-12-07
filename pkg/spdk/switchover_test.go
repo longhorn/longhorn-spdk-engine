@@ -54,9 +54,11 @@ func (s *TestSuite) TestEngineFrontendSwitchOverTargetNvmfSuccess(c *C) {
 	expectedEndpoint := GetNvmfEndpoint(expectedNQN, "10.0.0.2", 3000)
 	c.Assert(ef.Endpoint, Equals, expectedEndpoint)
 	c.Assert(ef.ActivePath, Equals, "10.0.0.2:3000")
-	c.Assert(len(ef.NvmeTCPPathMap), Equals, 2)
+	c.Assert(ef.PreferredPath, Equals, "10.0.0.2:3000")
+	c.Assert(len(ef.NvmeTCPPathMap), Equals, 1)
+	c.Assert(ef.NvmeTCPPathMap["10.0.0.1:2000"], IsNil)
+	c.Assert(ef.NvmeTCPPathMap["10.0.0.2:3000"], NotNil)
 	c.Assert(ef.NvmeTCPPathMap["10.0.0.2:3000"].ANAState, Equals, NvmeTCPANAStateOptimized)
-	c.Assert(ef.NvmeTCPPathMap["10.0.0.1:2000"].ANAState, Equals, NvmeTCPANAStateInaccessible)
 
 	select {
 	case <-updateCh:
@@ -624,9 +626,11 @@ func (s *TestSuite) TestEngineFrontendSwitchOverTargetBlockdevAlreadyConnectedRe
 	c.Assert(ef.NvmeTcpFrontend.TargetPort, Equals, int32(3000))
 	c.Assert(ef.Endpoint, Equals, "/dev/longhorn/vol-a")
 	c.Assert(ef.ActivePath, Equals, "10.0.0.2:3000")
-	c.Assert(len(ef.NvmeTCPPathMap), Equals, 2)
+	c.Assert(ef.PreferredPath, Equals, "10.0.0.2:3000")
+	c.Assert(len(ef.NvmeTCPPathMap), Equals, 1)
+	c.Assert(ef.NvmeTCPPathMap["10.0.0.1:2000"], IsNil)
+	c.Assert(ef.NvmeTCPPathMap["10.0.0.2:3000"], NotNil)
 	c.Assert(ef.NvmeTCPPathMap["10.0.0.2:3000"].ANAState, Equals, NvmeTCPANAStateOptimized)
-	c.Assert(ef.NvmeTCPPathMap["10.0.0.1:2000"].ANAState, Equals, NvmeTCPANAStateInaccessible)
 
 	select {
 	case <-updateCh:
