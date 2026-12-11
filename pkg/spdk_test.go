@@ -27,6 +27,7 @@ import (
 
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
+	. "gopkg.in/check.v1"
 
 	"github.com/longhorn/types/pkg/generated/spdkrpc"
 
@@ -45,8 +46,6 @@ import (
 	"github.com/longhorn/longhorn-spdk-engine/pkg/util"
 
 	server "github.com/longhorn/longhorn-spdk-engine/pkg/spdk"
-
-	. "gopkg.in/check.v1"
 )
 
 var (
@@ -246,7 +245,7 @@ func launchTestSPDKGRPCServer(ctx context.Context, c *C, ip string, execute func
 	if len(clientFactory) != 0 {
 		factory = clientFactory[0]
 	}
-	srv, err := server.NewServer(ctx, defaultTestStartPort, defaultTestEndPort, factory)
+	srv, err := server.NewServer(ctx, defaultTestStartPort, defaultTestEndPort, commonnet.IPFamilyUnspecified, factory)
 	c.Assert(err, IsNil)
 
 	spdkGRPCListener, err := net.Listen("tcp", net.JoinHostPort(ip, strconv.Itoa(types.SPDKServicePort)))

@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 
+	. "gopkg.in/check.v1"
+
 	"github.com/longhorn/types/pkg/generated/spdkrpc"
 
-	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
+	commonnet "github.com/longhorn/go-common-libs/net"
 
-	. "gopkg.in/check.v1"
+	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
 )
 
 const (
@@ -82,4 +84,24 @@ func (s *TestSuite) TestGetOrCreateShardGroupRunningReuseRejectsGrownSpecSize(c 
 	_, err := srv.getOrCreateShardGroup(newShardGroupCreateRequest(testGrownSpecSize))
 	c.Assert(err, NotNil)
 	c.Assert(sg.SpecSize, Equals, testCachedSpecSize)
+}
+
+// A new shardgroup must get the IP family of the server.
+func (s *TestSuite) TestGetOrCreateShardGroupUsesServerIPFamily(c *C) {
+	fmt.Println("Testing Server.getOrCreateShardGroup gives the server IP family to a new shardgroup")
+
+	serverFamily := commonnet.IPFamilyIPv6
+	srv := &Server{
+		ctx:           context.Background(),
+		ipFamily:      serverFamily,
+		shardGroupMap: map[string]*ShardGroup{},
+		updateChs: map[lhtypes.InstanceType]chan interface{}{
+			lhtypes.InstanceTypeShardGroup: make(chan interface{}, 1),
+		},
+	}
+
+	sg, err := srv.getOrCreateShardGroup(newShardGroupCreateRequest(testCachedSpecSize))
+	c.Assert(err, IsNil)
+	c.Assert(sg, NotNil)
+	c.Assert(sg.ipFamily, Equals, serverFamily)
 }

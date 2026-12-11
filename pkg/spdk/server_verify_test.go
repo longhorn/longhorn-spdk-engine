@@ -14,6 +14,7 @@ import (
 	cockroacherrors "github.com/cockroachdb/errors"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
+	. "gopkg.in/check.v1"
 
 	"github.com/longhorn/types/pkg/generated/spdkrpc"
 
@@ -21,8 +22,6 @@ import (
 	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
 
 	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
-
-	. "gopkg.in/check.v1"
 )
 
 func (s *TestSuite) TestNewReplicaExistingReplicaUpdatesMetadataIdempotently(c *C) {
@@ -505,6 +504,8 @@ func (s *TestSuite) TestSyncVerifiedObjectsWithEmptyState(c *C) {
 func (s *TestSuite) TestEngineFrontendCreateRegistersNewFrontend(c *C) {
 	fmt.Println("Testing EngineFrontendCreate registers a new frontend in the map")
 
+	defer setTestPodIP(c)()
+
 	srv := &Server{
 		engineFrontendMap: map[string]*EngineFrontend{},
 		volumeHostLocks:   map[string]*volumeHostLockEntry{},
@@ -535,6 +536,8 @@ func (s *TestSuite) TestEngineFrontendCreateRegistersNewFrontend(c *C) {
 
 func (s *TestSuite) TestEngineFrontendCreateReturnsAlreadyExistsForDuplicate(c *C) {
 	fmt.Println("Testing EngineFrontendCreate returns AlreadyExists for duplicate name")
+
+	defer setTestPodIP(c)()
 
 	updateCh := make(chan interface{}, 1)
 
@@ -573,6 +576,8 @@ func (s *TestSuite) TestEngineFrontendCreateReturnsAlreadyExistsForDuplicate(c *
 
 func (s *TestSuite) TestEngineFrontendCreateDoesNotRegisterFailedFrontend(c *C) {
 	fmt.Println("Testing EngineFrontendCreate does not leave a stale frontend after target address validation fails")
+
+	defer setTestPodIP(c)()
 
 	srv := &Server{
 		engineFrontendMap: map[string]*EngineFrontend{},
@@ -625,6 +630,8 @@ func (s *TestSuite) TestEngineFrontendCreateDoesNotRegisterFailedFrontend(c *C) 
 
 func (s *TestSuite) TestEngineFrontendCreateRejectedWhileRestoreFrontendRegistered(c *C) {
 	fmt.Println("Testing EngineFrontendCreate is rejected while a restore frontend of the same volume is still tearing down")
+
+	defer setTestPodIP(c)()
 
 	// Every successful Create sends one update on this channel and nothing
 	// drains it here, so the buffer must hold both successful creates below.
@@ -685,6 +692,8 @@ func (s *TestSuite) TestEngineFrontendCreateRejectedWhileRestoreFrontendRegister
 
 func (s *TestSuite) TestEngineFrontendCreateRejectedWhenRestoreFrontendRegistersDuringCreate(c *C) {
 	fmt.Println("Testing EngineFrontendCreate is rejected when a restore frontend registers after the create passed its first lock section")
+
+	defer setTestPodIP(c)()
 
 	updateCh := make(chan interface{}, 1)
 	srv := &Server{
@@ -971,6 +980,8 @@ func (s *TestSuite) TestEngineFrontendCreateInvalidAddressDoesNotEvictPendingEf(
 
 func (s *TestSuite) TestEngineFrontendCreateEvictsMultiplePendingRecoveries(c *C) {
 	fmt.Println("Testing EngineFrontendCreate evicts both name and volume Pending recoveries in one request")
+
+	defer setTestPodIP(c)()
 
 	updateCh := make(chan interface{}, 1)
 	sameName := NewEngineFrontend("ef-new", "engine-old-name", "vol-old", lhtypes.FrontendSPDKTCPNvmf, 1024, 0, 0, updateCh, nil)

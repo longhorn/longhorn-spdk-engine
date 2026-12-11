@@ -4,13 +4,15 @@ import (
 	"errors"
 	"time"
 
-	btypes "github.com/longhorn/backupstore/types"
-	commonbitmap "github.com/longhorn/go-common-libs/bitmap"
-	commonns "github.com/longhorn/go-common-libs/ns"
-	spdkclient "github.com/longhorn/go-spdk-helper/pkg/spdk/client"
 	"github.com/sirupsen/logrus"
 
 	. "gopkg.in/check.v1"
+
+	btypes "github.com/longhorn/backupstore/types"
+	commonbitmap "github.com/longhorn/go-common-libs/bitmap"
+	commonnet "github.com/longhorn/go-common-libs/net"
+	commonns "github.com/longhorn/go-common-libs/ns"
+	spdkclient "github.com/longhorn/go-spdk-helper/pkg/spdk/client"
 )
 
 func (s *TestSuite) TestUpdateBackupStatusPrefersErrorOverComplete(c *C) {
@@ -490,4 +492,77 @@ func (s *TestSuite) TestPruneRetainedBackupsSkipsTerminalBackupsBeforeCleanup(c 
 	c.Assert(backup.replica, NotNil)
 	c.Assert(backup.fragmap, NotNil)
 	c.Assert(backup.executor, NotNil)
+}
+
+func (s *TestSuite) TestNewBackup(c *C) {
+	errNoIPv6 := errors.New("no usable IPv6 address")
+
+	testCases := []struct {
+		name     string
+		podIP    string
+		podIPErr error
+		replica  *Replica
+		wantIP   string
+		wantErr  bool
+	}{
+		{
+			name:   "without replica",
+			podIP:  "2001:db8::1",
+			wantIP: "2001:db8::1",
+		},
+		{
+			name:  "with replica from different family",
+			podIP: "2001:db8::1",
+			replica: &Replica{
+				ipFamily:  commonnet.IPFamilyIPv4,
+				IP:        "192.0.2.1",
+				PortStart: 2000,
+			},
+			wantIP: "2001:db8::1",
+		},
+		{
+			name:     "pod IP selection error is returned",
+			podIPErr: errNoIPv6,
+			wantErr:  true,
+		},
+	}
+
+	for _, tc := range testCases {
+		c.Logf("testing NewBackup.%s", tc.name)
+		func() {
+			// Stub the pod IP selector so that the result does not depend on
+			// the network interfaces of the host, such as lhnet1.
+			origBackupGetIPForPod := backupGetIPForPod
+			defer func() {
+				backupGetIPForPod = origBackupGetIPForPod
+			}()
+			var gotFamilies []commonnet.IPFamily
+			backupGetIPForPod = func(family commonnet.IPFamily) (string, error) {
+				gotFamilies = append(gotFamilies, family)
+				return tc.podIP, tc.podIPErr
+			}
+
+			portAllocator, err := commonbitmap.NewBitmap(1000, 1000)
+			c.Assert(err, IsNil, Commentf("Test case '%s': unexpected bitmap error", tc.name))
+
+			backup, err := NewBackup(nil, "backup", "volume", "snapshot", commonnet.IPFamilyIPv6,
+				tc.replica, portAllocator, nil)
+
+			c.Assert(gotFamilies, DeepEquals, []commonnet.IPFamily{commonnet.IPFamilyIPv6},
+				Commentf("Test case '%s': unexpected pod IP selector families", tc.name))
+
+			if tc.wantErr {
+				c.Assert(errors.Is(err, tc.podIPErr), Equals, true,
+					Commentf("Test case '%s': NewBackup() error = %v, want %v", tc.name, err, tc.podIPErr))
+				return
+			}
+			c.Assert(err, IsNil, Commentf("Test case '%s': unexpected error", tc.name))
+			defer func() {
+				c.Check(portAllocator.ReleaseRange(backup.Port, backup.Port), IsNil,
+					Commentf("Test case '%s': failed to release backup port", tc.name))
+			}()
+
+			c.Assert(backup.IP, Equals, tc.wantIP, Commentf("Test case '%s': unexpected backup IP", tc.name))
+		}()
+	}
 }

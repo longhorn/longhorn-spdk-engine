@@ -128,6 +128,7 @@ type Engine struct {
 	SpecSize   uint64
 	ActualSize uint64
 	Frontend   string
+	ipFamily   commonnet.IPFamily
 
 	ctrlrLossTimeout     int
 	fastIOFailTimeoutSec int
@@ -184,6 +185,12 @@ type Engine struct {
 }
 
 func NewEngine(engineName, volumeName, frontend string, specSize uint64, engineUpdateCh chan interface{}, snapshotMaxCount int32, newServiceClient ServiceClientFactory) *Engine {
+	return newEngine(engineName, volumeName, frontend, specSize, engineUpdateCh, snapshotMaxCount,
+		commonnet.IPFamilyUnspecified, newServiceClient)
+}
+
+func newEngine(engineName, volumeName, frontend string, specSize uint64, engineUpdateCh chan interface{}, snapshotMaxCount int32,
+	ipFamily commonnet.IPFamily, newServiceClient ServiceClientFactory) *Engine {
 	log := logrus.StandardLogger().WithFields(logrus.Fields{
 		"engineName": engineName,
 		"volumeName": volumeName,
@@ -208,6 +215,7 @@ func NewEngine(engineName, volumeName, frontend string, specSize uint64, engineU
 		Name:       engineName,
 		VolumeName: volumeName,
 		Frontend:   frontend,
+		ipFamily:   ipFamily,
 		SpecSize:   specSize,
 
 		// TODO: support user-defined values
@@ -336,8 +344,7 @@ func (e *Engine) Create(spdkClient *spdkclient.Client, replicaAddressMap map[str
 // kernel multipath layer does not route I/O to the new path until explicitly
 // promoted.
 func (e *Engine) createNVMeTCPTarget(spdkClient *spdkclient.Client, superiorPortAllocator *commonbitmap.Bitmap, portCount int32, initialANAState NvmeTCPANAState) error {
-	// nolint: staticcheck // Keep legacy IP selection until callers migrate to the new helpers.
-	podIP, err := commonnet.GetIPForPod()
+	podIP, err := commonnet.GetIPForPodByNetworkAndFamily(e.ipFamily)
 	if err != nil {
 		return err
 	}
