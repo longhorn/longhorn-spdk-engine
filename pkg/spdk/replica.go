@@ -1544,16 +1544,17 @@ func (r *Replica) stopAllSnapshotHashing(spdkClient *spdkclient.Client) error {
 }
 
 func (r *Replica) cleanupLvolTrees(spdkClient *spdkclient.Client) error {
-	if len(r.ActiveChain) <= 1 {
-		return nil
-	}
-
 	bdevLvolMap, err := GetBdevLvolMapWithFilter(spdkClient, r.replicaLvolFilter)
 	if err != nil {
 		return err
 	}
 
 	for lvolName, bdevLvol := range bdevLvolMap {
+		// The filter checks the lvol name only. Skip the lvols in the other lvstores.
+		if spdktypes.GetLvsNameFromAlias(bdevLvol.Aliases[0]) != r.LvsName {
+			continue
+		}
+
 		// Skip entrypoint lvols (normally already deleted, but guard against silent failures).
 		if IsCloneEntrypointLvol(lvolName) || IsCloneEntrypointTmpHeadLvol(lvolName) {
 			continue
@@ -1647,6 +1648,15 @@ func (r *Replica) Delete(spdkClient *spdkclient.Client, cleanupRequired bool, su
 
 	// Forbid deletion while clone replicas still reference entrypoints.
 	if cleanupRequired {
+		// A replica that is never constructed, e.g. the one left by an interrupted rebuilding, does not know its
+		// clone entrypoints.
+		if len(r.ActiveChain) <= 1 {
+			bdevLvolMap, err := GetBdevLvolMapWithFilter(spdkClient, r.replicaLvolFilter)
+			if err != nil {
+				return err
+			}
+			r.recoverCloneEntrypointInfo(bdevLvolMap)
+		}
 		for epName, epInfo := range r.cloneEntrypointMap {
 			if len(epInfo.CloneReplicas) > 0 {
 				return fmt.Errorf("cannot delete replica %s with cleanup: clone entrypoint %s still has %d active clone replicas",
@@ -1718,6 +1728,25 @@ func (r *Replica) Delete(spdkClient *spdkclient.Client, cleanupRequired bool, su
 			return errors.Wrapf(err, "failed to delete clone entrypoint %s during replica %s deletion", epName, r.Name)
 		}
 		delete(r.cloneEntrypointMap, epName)
+	}
+
+	// The degraded lvols, e.g. the snapshots created during an interrupted rebuilding, have no bdev. Delete them
+	// before the head, so that the replica can still be detected by its head if any of them cannot be deleted.
+	lvolList, err := spdkClient.BdevLvolGetLvols("", "")
+	if err != nil {
+		return err
+	}
+	var errs error
+	for _, lvol := range lvolList {
+		if !lvol.IsDegraded || lvol.Lvs.Name != r.LvsName || lvol.Name == r.Name || !IsReplicaLvol(r.Name, lvol.Name) || IsCloneEntrypointLvol(lvol.Name) || IsCloneEntrypointTmpHeadLvol(lvol.Name) {
+			continue
+		}
+		if _, err := spdkClient.BdevLvolDelete(lvol.UUID); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
+			errs = multierr.Append(errs, errors.Wrapf(err, "failed to delete degraded lvol %v(%v)", lvol.Alias, lvol.UUID))
+		}
+	}
+	if errs != nil {
+		return errs
 	}
 
 	// Use r.Alias here since we don't know if an errored replicas still contains the head lvol
