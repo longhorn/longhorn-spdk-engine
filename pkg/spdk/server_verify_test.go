@@ -133,6 +133,41 @@ func (s *TestSuite) TestBuildLvsUUIDNameMap(c *C) {
 	c.Assert(m["uuid-b"], Equals, "disk-b")
 }
 
+func (s *TestSuite) TestIsOrphanRebuildingLvol(c *C) {
+	replicaMap := map[string]*Replica{
+		"vol-r-11111111": {},
+	}
+	bdevLvolMap := map[string]*spdktypes.BdevInfo{
+		"vol-r-22222222": {},
+	}
+
+	testCases := []struct {
+		lvolName string
+		expected bool
+	}{
+		// Left by an interrupted rebuilding
+		{"vol-r-aaaaaaaa-rebuilding", true},
+		// The volume name contains "-snap-"
+		{"data-snap-vol-r-aaaaaaaa-rebuilding", true},
+		// The replica record exists
+		{"vol-r-11111111-rebuilding", false},
+		// The replica head bdev exists
+		{"vol-r-22222222-rebuilding", false},
+		// Not a rebuilding lvol
+		{"vol-r-aaaaaaaa", false},
+		{"vol-r-aaaaaaaa-snap-snap1", false},
+		// Not a rebuilding lvol of a replica
+		{"vol-rebuilding", false},
+		// A snapshot lvol whose snapshot name ends with the rebuilding suffix, or the rebuilding lvol of a volume
+		// whose name contains the snapshot infix. They cannot be told apart, so the lvol is kept.
+		{"vol-r-aaaaaaaa-snap-x-r-bbbbbbbb-rebuilding", false},
+		{"vol-r-11111111-snap-x-r-bbbbbbbb-rebuilding", false},
+	}
+	for _, tc := range testCases {
+		c.Assert(isOrphanRebuildingLvol(tc.lvolName, replicaMap, bdevLvolMap), Equals, tc.expected, Commentf("lvol %v", tc.lvolName))
+	}
+}
+
 func (s *TestSuite) TestHandleVerifyErrorBrokenPipe(c *C) {
 	fmt.Println("Testing handleVerifyError with broken pipe error")
 

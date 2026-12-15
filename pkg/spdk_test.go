@@ -1715,7 +1715,7 @@ func (s *TestSuite) TestRuntimeMonitoringVerifyStaleCacheRemoval(c *C) {
 }
 
 func (s *TestSuite) TestRuntimeMonitoringVerifySkipRebuildingAndCloningLvol(c *C) {
-	fmt.Println("Testing runtime monitoring verify() skips rebuilding and cloning lvols")
+	fmt.Println("Testing runtime monitoring verify() does not take rebuilding and cloning lvols as replicas, and deletes the orphan rebuilding lvol")
 	withRuntimeMonitoringTestEnv(c, "aio", func(env *runtimeMonitoringTestEnv) {
 		baseReplicaName := fmt.Sprintf("matrix-r-%s", strings.ReplaceAll(util.UUID(), "-", "")[:8])
 		rebuildingLvolName := server.GetReplicaRebuildingLvolName(baseReplicaName)
@@ -1739,6 +1739,19 @@ func (s *TestSuite) TestRuntimeMonitoringVerifySkipRebuildingAndCloningLvol(c *C
 					}
 					return err
 				}
+			}
+			return nil
+		})
+		c.Assert(err, IsNil)
+
+		// The rebuilding lvol without the replica is deleted. The cloning lvol is kept.
+		err = retry.New(monitoringRetryOpts(env.ctx, 8)...).Do(func() error {
+			lvolList, err := env.rawSPDKCli.BdevLvolGetLvols("", "")
+			if err != nil {
+				return err
+			}
+			if len(lvolList) != 1 || lvolList[0].Name != cloningLvolName {
+				return fmt.Errorf("expected the cloning lvol %s only, got %+v", cloningLvolName, lvolList)
 			}
 			return nil
 		})
