@@ -3,6 +3,7 @@ package spdk
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -469,6 +470,25 @@ func buildLvsUUIDNameMap(lvsList []spdktypes.LvstoreInfo) map[string]string {
 	return lvsUUIDNameMap
 }
 
+// isOrphanRebuildingLvol checks if the lvol is a rebuilding lvol left by an interrupted rebuilding.
+// A rebuilding lvol is never reused, and the replica head bdev always exists during the rebuilding.
+// Without the replica record and the head bdev, it must be left by an interrupted rebuilding.
+func isOrphanRebuildingLvol(lvolName string, replicaMap map[string]*Replica, bdevLvolMap map[string]*spdktypes.BdevInfo) bool {
+	if !IsRebuildingLvol(lvolName) {
+		return false
+	}
+	replicaName := GetReplicaNameFromRebuildingLvolName(lvolName)
+	if !IsProbablyReplicaName(replicaName) || replicaMap[replicaName] != nil || bdevLvolMap[replicaName] != nil {
+		return false
+	}
+	// A snapshot lvol <replica>-snap-<snapshot>, whose snapshot name may end with the rebuilding suffix, is not a
+	// rebuilding lvol. Check the name rather than the snapshot flag, since a snapshot without clones is not reported
+	// as a snapshot after the lvstore is reloaded. The owner cannot tell either, since a replica can lose its head,
+	// e.g. during a snapshot revert. So the rebuilding lvol of a volume whose name contains this infix is kept too.
+	isSnapshotLvol, _ := regexp.MatchString("-r-[a-zA-Z0-9]{8}-snap-", lvolName)
+	return !isSnapshotLvol
+}
+
 func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 	bdevList, err := state.spdkClient.BdevGetBdevs("", 0)
 	if err != nil {
@@ -512,6 +532,13 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 		}
 		if IsRebuildingLvol(lvolName) {
 			if state.replicaMap[GetReplicaNameFromRebuildingLvolName(lvolName)] != nil {
+				continue
+			}
+			if isOrphanRebuildingLvol(lvolName, state.replicaMap, bdevLvolMap) {
+				logrus.Infof("Found one orphan rebuilding lvol %v(%v) while there is no replica record or head bdev in the server", lvolName, bdevLvol.UUID)
+				if _, err := state.spdkClient.BdevLvolDelete(bdevLvol.UUID); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
+					logrus.WithError(err).Warnf("Failed to clean up orphan rebuilding lvol %v", lvolName)
+				}
 				continue
 			}
 		}
