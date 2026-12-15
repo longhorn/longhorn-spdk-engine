@@ -55,6 +55,10 @@ RUN echo "Cloning longhorn/dep-versions SRC_BRANCH=${SRC_BRANCH} SRC_TAG=${SRC_T
     fi && \
     echo "dep-versions commit: $(git rev-parse HEAD)"
 
+# SPDK pkgdep installs pip<26 into its own virtualenv, then current pip-tools
+# calls check_release_control_exclusive, which exists only in pip 26.2.2+.
+RUN sed -i "/python3-pyelftools/a sed -i 's/pip<26/pip>=26.2.2/' ./scripts/pkgdep/helpers.sh" /usr/src/dep-versions/scripts/build-spdk.sh
+
 # Build spdk
 RUN export REPO_OVERRIDE="" && \
     export COMMIT_ID_OVERRIDE="" && \
