@@ -3,9 +3,12 @@ package spdk
 import (
 	"fmt"
 
-	"github.com/longhorn/types/pkg/generated/spdkrpc"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
+
+	"github.com/longhorn/types/pkg/generated/spdkrpc"
+
+	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
 
 	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
 
@@ -84,7 +87,7 @@ func (s *TestSuite) TestIsShardedEngine(c *C) {
 
 	for name, tc := range testCases {
 		fmt.Println("Testing isShardedEngine:", name)
-		e := NewEngine("engine-a", "vol-a", lhtypes.FrontendSPDKTCPBlockdev, 10, make(chan interface{}, 1), defaultTestSnapshotMaxCount, nil)
+		e := NewEngine("engine-a", "vol-a", lhtypes.FrontendSPDKTCPBlockdev, spdktypes.NvmeTransportTypeTCP, 10, make(chan interface{}, 1), defaultTestSnapshotMaxCount, nil)
 		e.backends = tc.backends
 		c.Assert(isShardedEngine(e), Equals, tc.expected, Commentf("case %q", name))
 	}

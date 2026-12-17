@@ -14,6 +14,7 @@ import (
 
 	"github.com/longhorn/go-spdk-helper/pkg/initiator"
 	"github.com/longhorn/go-spdk-helper/pkg/jsonrpc"
+	"github.com/longhorn/types/pkg/generated/enginerpc"
 
 	commonns "github.com/longhorn/go-common-libs/ns"
 	commontypes "github.com/longhorn/go-common-libs/types"
@@ -74,7 +75,9 @@ func exposeSnapshotLvolBdev(spdkClient *spdkclient.Client, lvsName, lvolName, ip
 	}
 
 	portStr := strconv.Itoa(int(port))
-	err = spdkClient.StartExposeBdev(helpertypes.GetNQN(lvolName), bdevLvolList[0].UUID, generateNGUID(lvolName), ip, portStr)
+	// Backup/restore snapshot export stays on TCP for the MVP; only the
+	// engine<->replica head fabric is transport-selectable.
+	err = spdkClient.StartExposeBdev(helpertypes.GetNQN(lvolName), bdevLvolList[0].UUID, generateNGUID(lvolName), ip, portStr, spdktypes.NvmeTransportTypeTCP)
 	if err != nil {
 		return "", "", errors.Wrapf(err, "failed to expose snapshot lvol bdev %v", lvolName)
 	}
@@ -119,11 +122,52 @@ func splitHostPort(address string) (string, int32, error) {
 	return address, 0, nil
 }
 
-// connectNVMfBdev connects to the NVMe/TCP target, which is exposed by a remote lvol bdev.
-// controllerName is typically the lvol name, and address is the IP:port of the NVMe/TCP target.
-func connectNVMfBdev(spdkClient *spdkclient.Client, controllerName, address string, ctrlrLossTimeout, fastIOFailTimeoutSec int, maxRetries int, retryInterval time.Duration) (bdevName string, err error) {
+// nvmeTransportFromProto maps the enginerpc.TransportType enum to the
+// go-spdk-helper NVMe transport type used throughout the engine/replica code.
+// The zero value (TRANSPORT_TYPE_TCP) maps to TCP so that engines and
+// replicas created by an older control plane - which never sets the field -
+// keep their historical TCP behavior.
+func nvmeTransportFromProto(t enginerpc.TransportType) spdktypes.NvmeTransportType {
+	switch t {
+	case enginerpc.TransportType_TRANSPORT_TYPE_RDMA:
+		return spdktypes.NvmeTransportTypeRDMA
+	default:
+		return spdktypes.NvmeTransportTypeTCP
+	}
+}
+
+// nvmeTransportToProto is the inverse of nvmeTransportFromProto.
+func nvmeTransportToProto(t spdktypes.NvmeTransportType) enginerpc.TransportType {
+	if isSameNvmeTransport(t, spdktypes.NvmeTransportTypeRDMA) {
+		return enginerpc.TransportType_TRANSPORT_TYPE_RDMA
+	}
+	return enginerpc.TransportType_TRANSPORT_TYPE_TCP
+}
+
+// isSameNvmeTransport compares two NVMe-oF transport types case-insensitively,
+// treating an empty value as TCP to match the historical default.
+func isSameNvmeTransport(a, b spdktypes.NvmeTransportType) bool {
+	if a == "" {
+		a = spdktypes.NvmeTransportTypeTCP
+	}
+	if b == "" {
+		b = spdktypes.NvmeTransportTypeTCP
+	}
+	return strings.EqualFold(string(a), string(b))
+}
+
+// connectNVMfBdev connects to the NVMe-oF target, which is exposed by a remote lvol bdev.
+// controllerName is typically the lvol name, and address is the IP:port of the NVMe-oF target.
+// trtype selects the NVMe-oF transport (TCP or RDMA); it must match the transport the
+// remote side used to expose the bdev. An empty trtype defaults to TCP for backward
+// compatibility.
+func connectNVMfBdev(spdkClient *spdkclient.Client, controllerName, address string, trtype spdktypes.NvmeTransportType, ctrlrLossTimeout, fastIOFailTimeoutSec int, maxRetries int, retryInterval time.Duration) (bdevName string, err error) {
 	if controllerName == "" || address == "" {
 		return "", fmt.Errorf("controllerName or address is empty")
+	}
+
+	if trtype == "" {
+		trtype = spdktypes.NvmeTransportTypeTCP
 	}
 
 	defer func() {
@@ -165,7 +209,7 @@ func connectNVMfBdev(spdkClient *spdkclient.Client, controllerName, address stri
 				helpertypes.GetNQN(controllerName),
 				ip,
 				port,
-				spdktypes.NvmeTransportTypeTCP,
+				trtype,
 				adrfam,
 				int32(ctrlrLossTimeout),
 				replicaReconnectDelaySec,
