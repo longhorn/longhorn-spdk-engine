@@ -4,11 +4,15 @@ import (
 	"context"
 	"fmt"
 
+	. "gopkg.in/check.v1"
+
 	"github.com/longhorn/types/pkg/generated/spdkrpc"
 
-	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
+	commonnet "github.com/longhorn/go-common-libs/net"
+	spdkclient "github.com/longhorn/go-spdk-helper/pkg/spdk/client"
+	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
 
-	. "gopkg.in/check.v1"
+	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
 )
 
 // newDetachableShard builds a non-exposed, port-less shard so Shard.Delete with
@@ -16,7 +20,7 @@ import (
 // allocator. A UUID is set to stand in for the on-disk lvol that detach must
 // preserve.
 func newDetachableShard(updateCh chan interface{}, state lhtypes.InstanceState) *Shard {
-	shard := NewShard("vol-a", 0, "lvs-a", "lvs-uuid-a", 100*1024*1024, updateCh)
+	shard := NewShard("vol-a", 0, "lvs-a", "lvs-uuid-a", 100*1024*1024, commonnet.IPFamilyUnspecified, updateCh)
 	shard.State = state
 	shard.UUID = "uuid-a"
 	return shard
@@ -51,7 +55,7 @@ func (s *TestSuite) TestGetOrCreateShardReuseAcceptsUnalignedSize(c *C) {
 	// There is no live SPDK here, so seed shardMap directly with NewShard
 	// (which rounds the size up to MiB). The next call then only runs the
 	// reuse check.
-	first := NewShard(req.VolumeName, req.SlotIndex, req.LvsName, req.LvsUuid, req.SizeBytes, srv.updateChs[lhtypes.InstanceTypeShard])
+	first := NewShard(req.VolumeName, req.SlotIndex, req.LvsName, req.LvsUuid, req.SizeBytes, commonnet.IPFamilyUnspecified, srv.updateChs[lhtypes.InstanceTypeShard])
 	srv.shardMap[first.Name] = first
 
 	// The same unaligned size must reuse the cached shard, not fail.
@@ -74,7 +78,7 @@ func (s *TestSuite) TestGetOrCreateShardReuseRejectsDifferentSize(c *C) {
 		},
 	}
 
-	first := NewShard("vol-a", 0, "lvs-a", "lvs-uuid-a", 100*1024*1024, srv.updateChs[lhtypes.InstanceTypeShard])
+	first := NewShard("vol-a", 0, "lvs-a", "lvs-uuid-a", 100*1024*1024, commonnet.IPFamilyUnspecified, srv.updateChs[lhtypes.InstanceTypeShard])
 	srv.shardMap[first.Name] = first
 
 	req := &spdkrpc.ShardCreateRequest{
@@ -162,4 +166,36 @@ func (s *TestSuite) TestServerShardDeleteAbsentShardDoesNotBumpGeneration(c *C) 
 	})
 	c.Assert(err, IsNil)
 	c.Assert(srv.shardMapGen, Equals, genBefore)
+}
+
+// A new shard must get the IP family of the server. The lvstore lookup hook
+// replaces the SPDK call of isLvsExist.
+func (s *TestSuite) TestGetOrCreateShardUsesServerIPFamily(c *C) {
+	fmt.Println("Testing Server.getOrCreateShard gives the server IP family to a new shard")
+
+	origGetLvstore := serverBdevLvolGetLvstore
+	defer func() { serverBdevLvolGetLvstore = origGetLvstore }()
+	serverBdevLvolGetLvstore = func(cli *spdkclient.Client, lvsName, uuid string) ([]spdktypes.LvstoreInfo, error) {
+		return []spdktypes.LvstoreInfo{{Name: "lvs-a", UUID: "lvs-uuid-a"}}, nil
+	}
+
+	serverFamily := commonnet.IPFamilyIPv6
+	srv := &Server{
+		ipFamily: serverFamily,
+		shardMap: map[string]*Shard{},
+		updateChs: map[lhtypes.InstanceType]chan any{
+			lhtypes.InstanceTypeShard: make(chan any, 1),
+		},
+	}
+
+	shard, err := srv.getOrCreateShard(&spdkrpc.ShardCreateRequest{
+		VolumeName: "vol-a",
+		SlotIndex:  0,
+		SizeBytes:  100 * 1024 * 1024,
+		LvsName:    "lvs-a",
+		LvsUuid:    "lvs-uuid-a",
+	})
+	c.Assert(err, IsNil)
+	c.Assert(shard, NotNil)
+	c.Assert(shard.ipFamily, Equals, serverFamily)
 }
