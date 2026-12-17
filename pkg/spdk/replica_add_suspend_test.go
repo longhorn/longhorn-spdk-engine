@@ -18,6 +18,8 @@ import (
 
 	"github.com/longhorn/types/pkg/generated/spdkrpc"
 
+	commonnet "github.com/longhorn/go-common-libs/net"
+
 	"github.com/longhorn/longhorn-spdk-engine/pkg/client"
 
 	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
@@ -200,7 +202,7 @@ func TestEngineFrontendSuspendKeepsFlushByDefault(t *testing.T) {
 // An engine frontend snapshot operation holds the frontend lock while it calls
 // into the Engine, so the frontend must be suspended outside the Engine lock.
 func TestEngineReplicaAddSuspendsFrontendOutsideEngineLock(t *testing.T) {
-	e := NewEngine("engine-a", "vol-a", lhtypes.FrontendEmpty, 10, make(chan interface{}, 1), defaultTestSnapshotMaxCount, nil)
+	e := NewEngine("engine-a", "vol-a", lhtypes.FrontendEmpty, commonnet.IPFamilyUnspecified, 10, make(chan interface{}, 1), defaultTestSnapshotMaxCount, nil)
 	e.State = lhtypes.InstanceStateRunning
 
 	suspends := 0
