@@ -7,10 +7,11 @@ import (
 
 	. "gopkg.in/check.v1"
 
-	"github.com/longhorn/longhorn-spdk-engine/pkg/types"
-
+	commonnet "github.com/longhorn/go-common-libs/net"
 	spdkclient "github.com/longhorn/go-spdk-helper/pkg/spdk/client"
 	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
+
+	"github.com/longhorn/longhorn-spdk-engine/pkg/types"
 )
 
 func Test(t *testing.T) { TestingT(t) }
@@ -135,7 +136,7 @@ func (s *TestSuite) TestExtractBackingImageAndDiskUUID(c *C) {
 }
 
 func (s *TestSuite) TestSetReplicaAdderInjectsRealFallback(c *C) {
-	e := NewEngine("test-engine", "test-volume", types.FrontendEmpty, 1, nil, defaultTestSnapshotMaxCount, nil)
+	e := NewEngine("test-engine", "test-volume", types.FrontendEmpty, commonnet.IPFamilyUnspecified, 1, nil, defaultTestSnapshotMaxCount, nil)
 
 	firstMock := &MockReplicaAdder{}
 	e.SetReplicaAdder(firstMock)
