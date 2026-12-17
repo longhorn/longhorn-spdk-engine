@@ -126,6 +126,8 @@ type EngineFrontend struct {
 	loadInitiatorNVMeDeviceInfoFn func(transportAddress, transportServiceID, subsystemNQN string) error
 	// Test hook for initiator endpoint loading.
 	loadInitiatorEndpointFn func(dmDeviceIsBusy bool) error
+	// Test hook for reading whether the dm device is suspended at recovery.
+	isDmDeviceSuspendedFn func(i *initiator.Initiator) (bool, error)
 	// Test hook for endpoint retrieval after switchover.
 	getInitiatorEndpointFn func() string
 	// Test hook for remote target ANA state synchronization during switchover.
@@ -2510,6 +2512,24 @@ func (ef *EngineFrontend) checkTargetReachable(address string) error {
 	return ef.wrapHostNetworkError(err, address)
 }
 
+// checkDmDeviceNotSuspended returns an error rather than resuming the device: the operation that
+// suspended it, such as a snapshot or a replica add, may still be running on the engine, and a resume
+// would let writes into the middle of it.
+func (ef *EngineFrontend) checkDmDeviceNotSuspended(i *initiator.Initiator) error {
+	isSuspended := i.IsSuspended
+	if ef.isDmDeviceSuspendedFn != nil {
+		isSuspended = func() (bool, error) { return ef.isDmDeviceSuspendedFn(i) }
+	}
+	suspended, err := isSuspended()
+	if err != nil {
+		return errors.Wrapf(err, "failed to get the state of dm device %s", i.Name)
+	}
+	if suspended {
+		return fmt.Errorf("dm device %s is suspended by an operation that the recovery cannot finish", i.Name)
+	}
+	return nil
+}
+
 func (ef *EngineFrontend) getInitiatorEndpoint() string {
 	if ef.getInitiatorEndpointFn != nil {
 		return ef.getInitiatorEndpointFn()
@@ -3084,6 +3104,11 @@ func (ef *EngineFrontend) RecoverFromHost(spdkClient *spdkclient.Client) error {
 		// Try to load the existing dm-device endpoint.
 		if err := ef.loadInitiatorEndpoint(false); err != nil {
 			recoverErr = errors.Wrapf(err, "failed to load endpoint during recovery of engine frontend %s", ef.Name)
+			return recoverErr
+		}
+
+		if err := ef.checkDmDeviceNotSuspended(i); err != nil {
+			recoverErr = errors.Wrapf(err, "failed to recover the dm device of engine frontend %s", ef.Name)
 			return recoverErr
 		}
 

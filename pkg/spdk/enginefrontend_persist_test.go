@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/longhorn/go-spdk-helper/pkg/initiator"
+
 	helpertypes "github.com/longhorn/go-spdk-helper/pkg/types"
 
 	"github.com/longhorn/longhorn-spdk-engine/pkg/client"
@@ -461,6 +463,7 @@ func (s *TestSuite) TestRecoverFromHostBlockdevReconnectsPersistedTarget(c *C) {
 		return nil
 	}
 	ef.loadInitiatorEndpointFn = func(dmDeviceIsBusy bool) error { return nil }
+	ef.isDmDeviceSuspendedFn = func(i *initiator.Initiator) (bool, error) { return false, nil }
 
 	err := ef.RecoverFromHost(nil)
 	c.Assert(err, IsNil)
@@ -562,6 +565,7 @@ func (s *TestSuite) TestRecoverFromHostBlockdevUsesPersistedTargetForControllerS
 	}
 	ef.checkTargetReachableFn = func(address string) error { return nil }
 	ef.loadInitiatorEndpointFn = func(dmDeviceIsBusy bool) error { return nil }
+	ef.isDmDeviceSuspendedFn = func(i *initiator.Initiator) (bool, error) { return false, nil }
 
 	err := ef.RecoverFromHost(nil)
 	c.Assert(err, IsNil)
@@ -618,6 +622,7 @@ func (s *TestSuite) TestRecoverFromHostBlockdevStalePersistedTargetFallsBackToAn
 	}
 	ef.checkTargetReachableFn = func(address string) error { return nil }
 	ef.loadInitiatorEndpointFn = func(dmDeviceIsBusy bool) error { return nil }
+	ef.isDmDeviceSuspendedFn = func(i *initiator.Initiator) (bool, error) { return false, nil }
 
 	err := ef.RecoverFromHost(nil)
 	c.Assert(err, IsNil)
