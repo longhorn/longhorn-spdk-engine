@@ -307,7 +307,19 @@ func GetSnapshotNameFromReplicaSnapshotLvolName(replicaName, snapLvolName string
 }
 
 func IsReplicaLvol(replicaName, lvolName string) bool {
-	return strings.HasPrefix(lvolName, fmt.Sprintf("%s-", replicaName)) || lvolName == replicaName
+	if lvolName == replicaName {
+		return true
+	}
+	if strings.HasPrefix(lvolName, GetReplicaSnapshotLvolNamePrefix(replicaName)) {
+		return true
+	}
+	switch lvolName {
+	case GetReplicaRebuildingLvolName(replicaName),
+		GetReplicaCloningLvolName(replicaName),
+		GetTmpSnapNameForCloningLvol(replicaName):
+		return true
+	}
+	return strings.HasPrefix(lvolName, fmt.Sprintf("%s-%s-", replicaName, ReplicaExpiredLvolSuffix))
 }
 
 func IsReplicaSnapshotLvol(replicaName, lvolName string) bool {
