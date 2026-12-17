@@ -42,3 +42,23 @@ func (s *TestSuite) TestDiskCreateRetryKeepsPreviousErrorMsg(c *C) {
 	c.Assert(disk.State, Equals, string(DiskStateCreating))
 	c.Assert(disk.Message, Equals, errorMsg)
 }
+
+// TestDiskCreateSkipsOngoingVerify covers longhorn/longhorn#14755: the lvols of a disk
+// being created are not all listed, so a verify that started before the disk
+// creation must not apply the replicas it detected.
+func (s *TestSuite) TestDiskCreateSkipsOngoingVerify(c *C) {
+	server := &Server{diskMap: map[string]*Disk{}}
+
+	server.Lock()
+	state := server.newVerifyState()
+	server.Unlock()
+
+	_, err := server.DiskCreate(context.Background(), &spdkrpc.DiskCreateRequest{
+		DiskName: "test-disk",
+		DiskUuid: "test-uuid",
+		DiskPath: "0000:05:00.0",
+	})
+	c.Assert(err, IsNil)
+
+	c.Assert(server.applyVerifiedState(state), Equals, false)
+}

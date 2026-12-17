@@ -40,9 +40,10 @@ type Server struct {
 	hotplugActive  atomic.Bool // use atomic.Bool to avoid data races across goroutines.
 
 	// replicaMapGen is bumped (under Lock) every time replicaMap is mutated
-	// by ReplicaCreate or ReplicaDelete.  verify() captures it in
-	// newVerifyState and compares in applyVerifiedState to detect
-	// concurrent mutations and skip stale overwrites.
+	// by ReplicaCreate or ReplicaDelete, and every time a disk creation
+	// starts.  verify() captures it in newVerifyState and compares in
+	// applyVerifiedState to detect concurrent mutations and skip stale
+	// overwrites.
 	replicaMapGen int64
 	// shardMapGen does the same for shardMap (ShardCreate/ShardDelete).
 	shardMapGen int64
@@ -299,6 +300,7 @@ type verifyState struct {
 	shardGroupMapGen      int64
 	shardGroupMapForSync  map[string]*ShardGroup
 	spdkClient            *spdkclient.Client
+	isDiskCreating        bool
 }
 
 func (s *Server) verify() (err error) {
@@ -403,6 +405,12 @@ func (s *Server) newVerifyState() *verifyState {
 	for k, v := range s.shardGroupMap {
 		state.shardGroupMap[k] = v
 		state.shardGroupMapForSync[k] = v
+	}
+	for _, disk := range s.diskMap {
+		if disk.GetState() == DiskStateCreating {
+			state.isDiskCreating = true
+			break
+		}
 	}
 	return state
 }
@@ -534,6 +542,40 @@ func getReplicaNameFromHeadlessSnapshotLvol(lvolName, lvsUUID string, lvolList [
 	return replicaName
 }
 
+// detectReplicasWithoutHeadBdev caches the replicas that have a degraded head lvol or have no head lvol, so that they
+// can be cleaned up or reported as orphans.
+func (s *Server) detectReplicasWithoutHeadBdev(state *verifyState, lvolList []spdktypes.LvolInfo) {
+	// While a disk is being created, the lvols of its lvstore are opened one by one and the ones not opened yet are
+	// not listed, so a replica without the head lvol in the list may be a healthy one. Check it after the disk is
+	// ready.
+	if state.isDiskCreating {
+		return
+	}
+
+	// A replica head whose external snapshot is gone, e.g. the head left by an interrupted rebuilding, is degraded
+	// and has no bdev.
+	for _, lvol := range lvolList {
+		if !isDegradedReplicaHead(&lvol, lvolList) || state.replicaMap[lvol.Name] != nil {
+			continue
+		}
+		state.replicaMap[lvol.Name] = NewReplica(s.ctx, lvol.Name, lvol.Lvs.Name, lvol.Lvs.UUID, 0, true, s.updateChs[types.InstanceTypeReplica], s.newServiceClient)
+		state.replicaMapForSync[lvol.Name] = state.replicaMap[lvol.Name]
+		logrus.Infof("Detected one possible existing replica %s(%s) with a degraded head lvol on disk %s(%s)", lvol.Alias, lvol.UUID, lvol.Lvs.Name, lvol.Lvs.UUID)
+	}
+
+	// A replica snapshot lvol, degraded or not, can be left without the replica head, e.g. by a replica deletion that
+	// removed the head only.
+	for _, lvol := range lvolList {
+		replicaName := getReplicaNameFromHeadlessSnapshotLvol(lvol.Name, lvol.Lvs.UUID, lvolList)
+		if replicaName == "" || state.replicaMap[replicaName] != nil {
+			continue
+		}
+		state.replicaMap[replicaName] = NewReplica(s.ctx, replicaName, lvol.Lvs.Name, lvol.Lvs.UUID, 0, true, s.updateChs[types.InstanceTypeReplica], s.newServiceClient)
+		state.replicaMapForSync[replicaName] = state.replicaMap[replicaName]
+		logrus.Infof("Detected one possible existing replica %s without the head lvol by its snapshot lvol %s(%s) on disk %s(%s)", replicaName, lvol.Alias, lvol.UUID, lvol.Lvs.Name, lvol.Lvs.UUID)
+	}
+}
+
 func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 	bdevList, err := state.spdkClient.BdevGetBdevs("", 0)
 	if err != nil {
@@ -640,32 +682,12 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 		}
 	}
 
-	// A replica head whose external snapshot is gone, e.g. the head left by an interrupted rebuilding, is degraded
-	// and has no bdev. Cache it as a replica so that it can be cleaned up or reported as an orphan.
+	// The degraded lvols have no bdev. List all the lvols to find them.
 	lvolList, err := state.spdkClient.BdevLvolGetLvols("", "")
 	if err != nil {
 		return err
 	}
-	for _, lvol := range lvolList {
-		if !isDegradedReplicaHead(&lvol, lvolList) || state.replicaMap[lvol.Name] != nil {
-			continue
-		}
-		state.replicaMap[lvol.Name] = NewReplica(s.ctx, lvol.Name, lvol.Lvs.Name, lvol.Lvs.UUID, 0, true, s.updateChs[types.InstanceTypeReplica], s.newServiceClient)
-		state.replicaMapForSync[lvol.Name] = state.replicaMap[lvol.Name]
-		logrus.Infof("Detected one possible existing replica %s(%s) with a degraded head lvol on disk %s(%s)", lvol.Alias, lvol.UUID, lvol.Lvs.Name, lvol.Lvs.UUID)
-	}
-
-	// A replica snapshot lvol, degraded or not, can be left without the replica head, e.g. by a replica deletion that
-	// removed the head only. Cache its replica as well so that it can be cleaned up or reported as an orphan.
-	for _, lvol := range lvolList {
-		replicaName := getReplicaNameFromHeadlessSnapshotLvol(lvol.Name, lvol.Lvs.UUID, lvolList)
-		if replicaName == "" || state.replicaMap[replicaName] != nil {
-			continue
-		}
-		state.replicaMap[replicaName] = NewReplica(s.ctx, replicaName, lvol.Lvs.Name, lvol.Lvs.UUID, 0, true, s.updateChs[types.InstanceTypeReplica], s.newServiceClient)
-		state.replicaMapForSync[replicaName] = state.replicaMap[replicaName]
-		logrus.Infof("Detected one possible existing replica %s without the head lvol by its snapshot lvol %s(%s) on disk %s(%s)", replicaName, lvol.Alias, lvol.UUID, lvol.Lvs.Name, lvol.Lvs.UUID)
-	}
+	s.detectReplicasWithoutHeadBdev(state, lvolList)
 
 	// Remove replicas from the cache if their lvol bdevs are gone.
 	for replicaName, r := range state.replicaMap {

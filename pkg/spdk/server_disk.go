@@ -46,6 +46,9 @@ func (s *Server) DiskCreate(ctx context.Context, req *spdkrpc.DiskCreateRequest)
 	// reason until this attempt reaches a conclusion.
 	disk.ErrorMsg = previousErrorMsg
 	s.diskMap[req.DiskName] = disk
+	// The lvols of the disk are opened from now on. A verify that has already started cannot tell if it sees all of
+	// them, so let it skip the replica map update.
+	s.replicaMapGen++
 	s.Unlock()
 
 	go func(d *Disk, req *spdkrpc.DiskCreateRequest) {

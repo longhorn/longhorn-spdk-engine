@@ -249,6 +249,29 @@ func (s *TestSuite) TestGetReplicaNameFromHeadlessSnapshotLvol(c *C) {
 	}
 }
 
+func (s *TestSuite) TestDetectReplicasWithoutHeadBdev(c *C) {
+	lvolList := []spdktypes.LvolInfo{
+		{Name: "vol-r-11111111", IsDegraded: true},
+		{Name: "vol-r-22222222-snap-snap1", IsSnapshot: true},
+		{Name: "vol-r-33333333"},
+		{Name: "vol-r-33333333-snap-snap1", IsSnapshot: true},
+	}
+	server := &Server{ctx: context.Background()}
+
+	// The lvols of a disk being created may not be all listed
+	state := &verifyState{replicaMap: map[string]*Replica{}, replicaMapForSync: map[string]*Replica{}, isDiskCreating: true}
+	server.detectReplicasWithoutHeadBdev(state, lvolList)
+	c.Assert(len(state.replicaMap), Equals, 0)
+	c.Assert(len(state.replicaMapForSync), Equals, 0)
+
+	state.isDiskCreating = false
+	server.detectReplicasWithoutHeadBdev(state, lvolList)
+	c.Assert(len(state.replicaMap), Equals, 2)
+	c.Assert(len(state.replicaMapForSync), Equals, 2)
+	c.Assert(state.replicaMap["vol-r-11111111"], NotNil)
+	c.Assert(state.replicaMap["vol-r-22222222"], NotNil)
+}
+
 func (s *TestSuite) TestHandleVerifyErrorBrokenPipe(c *C) {
 	fmt.Println("Testing handleVerifyError with broken pipe error")
 
@@ -484,6 +507,24 @@ func (s *TestSuite) TestNewVerifyStateLockedCopiesMaps(c *C) {
 	c.Assert(ok, Equals, true)
 	_, ok = state.backingImageMap["bi1"]
 	c.Assert(ok, Equals, true)
+}
+
+func (s *TestSuite) TestNewVerifyStateDetectsDiskCreating(c *C) {
+	ready := NewDisk("disk-a", "uuid-a", "/dev/a", "", 4096)
+	ready.State = DiskStateReady
+	server := &Server{diskMap: map[string]*Disk{"disk-a": ready}}
+
+	server.Lock()
+	state := server.newVerifyState()
+	server.Unlock()
+	c.Assert(state.isDiskCreating, Equals, false)
+
+	server.diskMap["disk-b"] = NewDisk("disk-b", "uuid-b", "/dev/b", "", 4096)
+
+	server.Lock()
+	state = server.newVerifyState()
+	server.Unlock()
+	c.Assert(state.isDiskCreating, Equals, true)
 }
 
 func (s *TestSuite) TestApplyVerifiedStateSkipsConcurrentReplicaMutation(c *C) {
