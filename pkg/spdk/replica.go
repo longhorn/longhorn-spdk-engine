@@ -4964,7 +4964,7 @@ func (r *Replica) backupRestoreIncrementally(backupURL, lastRestored, snapshotLv
 		"concurrentLimit":  concurrentLimit,
 	}).Info("Start restoring backup incrementally")
 
-	return backupstore.RestoreDeltaBlockBackupIncrementally(r.ctx, &backupstore.DeltaRestoreConfig{
+	return restoreDeltaBlockBackupIncrementallyFn(r.ctx, &backupstore.DeltaRestoreConfig{
 		BackupURL:       backupURL,
 		DeltaOps:        r.restore,
 		LastBackupName:  lastRestored,
@@ -4983,7 +4983,7 @@ func (r *Replica) backupRestore(backupURL, snapshotLvolName string, concurrentLi
 		"concurrentLimit":  concurrentLimit,
 	}).Info("Start restoring backup")
 
-	return backupstore.RestoreDeltaBlockBackup(r.ctx, &backupstore.DeltaRestoreConfig{
+	return restoreDeltaBlockBackupFn(r.ctx, &backupstore.DeltaRestoreConfig{
 		BackupURL:       backupURL,
 		DeltaOps:        r.restore,
 		Filename:        snapshotLvolName,

@@ -52,10 +52,31 @@ func (s *TestSuite) TestReplicaBackupCreateRejectsInvalidEncryptionCredential(c 
 	c.Assert(strings.Contains(err.Error(), "encryption"), Equals, true)
 }
 
+func captureRestoreConfigs() (got *[]*backupstore.DeltaRestoreConfig, restore func()) {
+	configs := []*backupstore.DeltaRestoreConfig{}
+	origFull := restoreDeltaBlockBackupFn
+	origInc := restoreDeltaBlockBackupIncrementallyFn
+	restoreDeltaBlockBackupFn = func(ctx context.Context, cfg *backupstore.DeltaRestoreConfig) error {
+		configs = append(configs, cfg)
+		return nil
+	}
+	restoreDeltaBlockBackupIncrementallyFn = func(ctx context.Context, cfg *backupstore.DeltaRestoreConfig) error {
+		configs = append(configs, cfg)
+		return nil
+	}
+	return &configs, func() {
+		restoreDeltaBlockBackupFn = origFull
+		restoreDeltaBlockBackupIncrementallyFn = origInc
+	}
+}
+
 func (s *TestSuite) TestReplicaBackupRestoreHelpersPassEncryptionConfig(c *C) {
 	enc, err := backupstore.NewEncryptionConfig(validBackupEncryptionCredential())
 	c.Assert(err, IsNil)
 	c.Assert(enc, NotNil)
+
+	got, restore := captureRestoreConfigs()
+	defer restore()
 
 	r := &Replica{
 		Name: "replica-enc",
@@ -65,12 +86,12 @@ func (s *TestSuite) TestReplicaBackupRestoreHelpersPassEncryptionConfig(c *C) {
 		},
 	}
 
-	// Invalid backup URL still executes the Encryption field assignment.
-	err = r.backupRestore("vfs:///tmp/does-not-exist-enc-test?backup=b1&volume=v1", "lvol-1", 1, enc)
-	c.Assert(err, NotNil)
-
-	err = r.backupRestoreIncrementally("vfs:///tmp/does-not-exist-enc-test?backup=b1&volume=v1", "prev", "lvol-1", 1, enc)
-	c.Assert(err, NotNil)
+	c.Assert(r.backupRestore("vfs:///tmp/enc?backup=b1&volume=v1", "lvol-1", 1, enc), IsNil)
+	c.Assert(r.backupRestoreIncrementally("vfs:///tmp/enc?backup=b1&volume=v1", "prev", "lvol-1", 1, enc), IsNil)
+	c.Assert(*got, HasLen, 2)
+	c.Assert((*got)[0].Encryption, Equals, enc)
+	c.Assert((*got)[1].Encryption, Equals, enc)
+	c.Assert((*got)[1].LastBackupName, Equals, "prev")
 }
 
 func (s *TestSuite) TestEngineBackupRestoreHelpersPassEncryptionConfig(c *C) {
@@ -78,14 +99,18 @@ func (s *TestSuite) TestEngineBackupRestoreHelpersPassEncryptionConfig(c *C) {
 	c.Assert(err, IsNil)
 	c.Assert(enc, NotNil)
 
+	got, restore := captureRestoreConfigs()
+	defer restore()
+
 	e := NewEngine("engine-enc", "vol-enc", "spdk-tcp-blockdev", 4096, make(chan interface{}, 1), 250, nil)
 	e.restore = &EngineRestore{
 		State: btypes.ProgressStateInProgress,
 	}
 
-	err = e.backupRestore("vfs:///tmp/does-not-exist-enc-test?backup=b1&volume=v1", 1, enc)
-	c.Assert(err, NotNil)
-
-	err = e.backupRestoreIncrementally("vfs:///tmp/does-not-exist-enc-test?backup=b1&volume=v1", "prev", 1, enc)
-	c.Assert(err, NotNil)
+	c.Assert(e.backupRestore("vfs:///tmp/enc?backup=b1&volume=v1", 1, enc), IsNil)
+	c.Assert(e.backupRestoreIncrementally("vfs:///tmp/enc?backup=b1&volume=v1", "prev", 1, enc), IsNil)
+	c.Assert(*got, HasLen, 2)
+	c.Assert((*got)[0].Encryption, Equals, enc)
+	c.Assert((*got)[1].Encryption, Equals, enc)
+	c.Assert((*got)[1].LastBackupName, Equals, "prev")
 }

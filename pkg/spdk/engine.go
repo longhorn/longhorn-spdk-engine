@@ -2451,6 +2451,12 @@ func (e *Engine) BackupRestore(spdkClient *spdkclient.Client, backupUrl, endpoin
 		return resp, nil, err
 	}
 
+	encryption, err := backupstore.NewEncryptionConfig(credential)
+	if err != nil {
+		e.recordBackupRestoreStartErrorLocked(spdkClient, backupUrl, "", superiorPortAllocator, err)
+		return resp, nil, err
+	}
+
 	prevRestore := e.restore
 	var prevRestoreStatus *EngineRestore
 	if prevRestore != nil {
@@ -2462,12 +2468,6 @@ func (e *Engine) BackupRestore(spdkClient *spdkclient.Client, backupUrl, endpoin
 		if !errors.Is(err, ErrAlreadyRestored) {
 			e.recordBackupRestoreStartErrorLocked(spdkClient, backupUrl, "", superiorPortAllocator, err)
 		}
-		return resp, nil, err
-	}
-
-	encryption, err := backupstore.NewEncryptionConfig(credential)
-	if err != nil {
-		e.recordBackupRestoreStartErrorLocked(spdkClient, backupUrl, "", superiorPortAllocator, err)
 		return resp, nil, err
 	}
 
@@ -2760,6 +2760,13 @@ func (e *Engine) revertRestoreBaselineBlockerLocked() error {
 	return nil
 }
 
+// Overridable in tests so a restore helper can be checked for the encryption
+// config it forwards, without contacting a backup target.
+var (
+	restoreDeltaBlockBackupFn              = backupstore.RestoreDeltaBlockBackup
+	restoreDeltaBlockBackupIncrementallyFn = backupstore.RestoreDeltaBlockBackupIncrementally
+)
+
 func (e *Engine) backupRestore(backupURL string, concurrentLimit int32, encryption *backupstore.EncryptionConfig) error {
 	backupURL = butil.UnescapeURL(backupURL)
 
@@ -2771,7 +2778,7 @@ func (e *Engine) backupRestore(backupURL string, concurrentLimit int32, encrypti
 	// The restore cycle's own context, not the engine's: FinalizeRestore and
 	// signalStop cancel it, so an aborted restore also ends the backupstore
 	// block producers, not just the workers.
-	return backupstore.RestoreDeltaBlockBackup(e.restore.Context(), &backupstore.DeltaRestoreConfig{
+	return restoreDeltaBlockBackupFn(e.restore.Context(), &backupstore.DeltaRestoreConfig{
 		BackupURL:       backupURL,
 		DeltaOps:        e.restore,
 		Filename:        "",
@@ -2790,7 +2797,7 @@ func (e *Engine) backupRestoreIncrementally(backupURL, lastRestored string, conc
 	}).Info("Starting incremental backup restore")
 
 	// See backupRestore for why this passes the restore cycle's context.
-	return backupstore.RestoreDeltaBlockBackupIncrementally(e.restore.Context(), &backupstore.DeltaRestoreConfig{
+	return restoreDeltaBlockBackupIncrementallyFn(e.restore.Context(), &backupstore.DeltaRestoreConfig{
 		BackupURL:       backupURL,
 		DeltaOps:        e.restore,
 		LastBackupName:  lastRestored,
