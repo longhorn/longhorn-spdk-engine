@@ -133,6 +133,121 @@ func (s *TestSuite) TestBuildLvsUUIDNameMap(c *C) {
 	c.Assert(m["uuid-b"], Equals, "disk-b")
 }
 
+func (s *TestSuite) TestIsOrphanRebuildingLvol(c *C) {
+	replicaMap := map[string]*Replica{
+		"vol-r-11111111": {},
+	}
+	bdevLvolMap := map[string]*spdktypes.BdevInfo{
+		"vol-r-22222222": {},
+	}
+
+	testCases := []struct {
+		lvolName string
+		expected bool
+	}{
+		// Left by an interrupted rebuilding
+		{"vol-r-aaaaaaaa-rebuilding", true},
+		// The volume name contains "-snap-"
+		{"data-snap-vol-r-aaaaaaaa-rebuilding", true},
+		// The replica record exists
+		{"vol-r-11111111-rebuilding", false},
+		// The replica head bdev exists
+		{"vol-r-22222222-rebuilding", false},
+		// Not a rebuilding lvol
+		{"vol-r-aaaaaaaa", false},
+		{"vol-r-aaaaaaaa-snap-snap1", false},
+		// Not a rebuilding lvol of a replica
+		{"vol-rebuilding", false},
+		// A snapshot lvol whose snapshot name ends with the rebuilding suffix, or the rebuilding lvol of a volume
+		// whose name contains the snapshot infix. They cannot be told apart, so the lvol is kept.
+		{"vol-r-aaaaaaaa-snap-x-r-bbbbbbbb-rebuilding", false},
+		{"vol-r-11111111-snap-x-r-bbbbbbbb-rebuilding", false},
+	}
+	for _, tc := range testCases {
+		c.Assert(isOrphanRebuildingLvol(tc.lvolName, replicaMap, bdevLvolMap), Equals, tc.expected, Commentf("lvol %v", tc.lvolName))
+	}
+}
+
+func (s *TestSuite) TestIsDegradedReplicaHead(c *C) {
+	lvolList := []spdktypes.LvolInfo{
+		{Name: "vol-r-aaaaaaaa", IsDegraded: true},
+		{Name: "vol-r-aaaaaaaa-snap-snap1", IsDegraded: true, IsSnapshot: true},
+		{Name: "vol-r-aaaaaaaa-rebuilding", IsDegraded: true},
+		// A degraded snapshot lvol whose snapshot name looks like a replica name
+		{Name: "vol-r-aaaaaaaa-snap-x-r-bbbbbbbb", IsDegraded: true, IsSnapshot: true},
+		// The same without clones after the lvstore is reloaded
+		{Name: "vol-r-aaaaaaaa-snap-y-r-cccccccc", IsDegraded: true},
+		// The replica of a volume whose name contains the snapshot infix
+		{Name: "vol-r-dddddddd-snap-z-r-eeeeeeee", IsDegraded: true},
+		// Not degraded
+		{Name: "vol-r-ffffffff"},
+		// The replica of a volume whose name contains the snapshot infix, and an unrelated lvol in another lvstore
+		{Name: "vol-r-gggggggg-snap-z-r-hhhhhhhh", IsDegraded: true},
+		{Name: "vol-r-gggggggg"},
+	}
+	lvolList[len(lvolList)-1].Lvs.UUID = "another-lvstore"
+	expected := map[string]bool{
+		"vol-r-aaaaaaaa":                   true,
+		"vol-r-dddddddd-snap-z-r-eeeeeeee": true,
+		"vol-r-gggggggg-snap-z-r-hhhhhhhh": true,
+	}
+	for idx := range lvolList {
+		c.Assert(isDegradedReplicaHead(&lvolList[idx], lvolList), Equals, expected[lvolList[idx].Name], Commentf("lvol %+v", lvolList[idx]))
+	}
+}
+
+func (s *TestSuite) TestHasDegradedReplicaHead(c *C) {
+	lvolList := []spdktypes.LvolInfo{
+		{Name: "vol-r-11111111", IsDegraded: true},
+		{Name: "vol-r-22222222-snap-snap1", IsDegraded: true, IsSnapshot: true},
+		{Name: "vol-r-33333333"},
+		{Name: "vol-r-44444444-copy-r-55555555", IsDegraded: true},
+	}
+
+	// The head is degraded
+	c.Assert(hasDegradedReplicaHead("vol-r-11111111", lvolList), Equals, true)
+	// Only a degraded snapshot lvol
+	c.Assert(hasDegradedReplicaHead("vol-r-22222222", lvolList), Equals, false)
+	// The head is not degraded
+	c.Assert(hasDegradedReplicaHead("vol-r-33333333", lvolList), Equals, false)
+	// The degraded head of another replica has the replica name as the prefix
+	c.Assert(hasDegradedReplicaHead("vol-r-44444444", lvolList), Equals, false)
+}
+
+func (s *TestSuite) TestGetReplicaNameFromHeadlessSnapshotLvol(c *C) {
+	lvolList := []spdktypes.LvolInfo{
+		{Name: "vol-r-22222222"},
+		{Name: "vol-r-33333333", IsDegraded: true},
+		{Name: "vol-r-44444444"},
+	}
+	lvolList[len(lvolList)-1].Lvs.UUID = "another-lvstore"
+
+	testCases := map[string]string{
+		// A snapshot lvol without the head
+		"vol-r-11111111-snap-snap1": "vol-r-11111111",
+		// The head lvol exists, with or without a bdev
+		"vol-r-22222222-snap-snap1": "",
+		"vol-r-33333333-snap-snap1": "",
+		// The lvol with the head name is in another lvstore
+		"vol-r-44444444-snap-snap1": "vol-r-44444444",
+		// Not a snapshot lvol
+		"vol-r-11111111":            "",
+		"vol-r-11111111-rebuilding": "",
+		"vol-snap-snap1":            "",
+		"-r-11111111-snap-snap1":    "",
+		// The lvol may belong to the replica of the volume vol-r-11111111-snap-vol
+		"vol-r-11111111-snap-vol-r-55555555":            "",
+		"vol-r-11111111-snap-vol-r-55555555-snap-snap1": "",
+		"vol-r-11111111-snap-vol-r-55555555-rebuilding": "",
+		// The lvol is a backing image or a shard
+		"bi-img-r-11111111-snap-img-disk-lvstore": "",
+		"shard-vol-r-11111111-snap-vol-0":         "",
+	}
+	for lvolName, expected := range testCases {
+		c.Assert(getReplicaNameFromHeadlessSnapshotLvol(lvolName, "", lvolList), Equals, expected, Commentf("lvol %s", lvolName))
+	}
+}
+
 func (s *TestSuite) TestHandleVerifyErrorBrokenPipe(c *C) {
 	fmt.Println("Testing handleVerifyError with broken pipe error")
 
