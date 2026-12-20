@@ -3,6 +3,7 @@ package spdk
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,9 +40,10 @@ type Server struct {
 	hotplugActive  atomic.Bool // use atomic.Bool to avoid data races across goroutines.
 
 	// replicaMapGen is bumped (under Lock) every time replicaMap is mutated
-	// by ReplicaCreate or ReplicaDelete.  verify() captures it in
-	// newVerifyState and compares in applyVerifiedState to detect
-	// concurrent mutations and skip stale overwrites.
+	// by ReplicaCreate or ReplicaDelete, and every time a disk creation
+	// starts.  verify() captures it in newVerifyState and compares in
+	// applyVerifiedState to detect concurrent mutations and skip stale
+	// overwrites.
 	replicaMapGen int64
 	// shardMapGen does the same for shardMap (ShardCreate/ShardDelete).
 	shardMapGen int64
@@ -298,6 +300,7 @@ type verifyState struct {
 	shardGroupMapGen      int64
 	shardGroupMapForSync  map[string]*ShardGroup
 	spdkClient            *spdkclient.Client
+	isDiskCreating        bool
 }
 
 func (s *Server) verify() (err error) {
@@ -403,6 +406,12 @@ func (s *Server) newVerifyState() *verifyState {
 		state.shardGroupMap[k] = v
 		state.shardGroupMapForSync[k] = v
 	}
+	for _, disk := range s.diskMap {
+		if disk.GetState() == DiskStateCreating {
+			state.isDiskCreating = true
+			break
+		}
+	}
 	return state
 }
 
@@ -469,6 +478,104 @@ func buildLvsUUIDNameMap(lvsList []spdktypes.LvstoreInfo) map[string]string {
 	return lvsUUIDNameMap
 }
 
+// isOrphanRebuildingLvol checks if the lvol is a rebuilding lvol left by an interrupted rebuilding.
+// A rebuilding lvol is never reused, and the replica head bdev always exists during the rebuilding.
+// Without the replica record and the head bdev, it must be left by an interrupted rebuilding.
+func isOrphanRebuildingLvol(lvolName string, replicaMap map[string]*Replica, bdevLvolMap map[string]*spdktypes.BdevInfo) bool {
+	if !IsRebuildingLvol(lvolName) {
+		return false
+	}
+	replicaName := GetReplicaNameFromRebuildingLvolName(lvolName)
+	if !IsProbablyReplicaName(replicaName) || replicaMap[replicaName] != nil || bdevLvolMap[replicaName] != nil {
+		return false
+	}
+	// A snapshot lvol <replica>-snap-<snapshot>, whose snapshot name may end with the rebuilding suffix, is not a
+	// rebuilding lvol. Check the name rather than the snapshot flag, since a snapshot without clones is not reported
+	// as a snapshot after the lvstore is reloaded. The owner cannot tell either, since a replica can lose its head,
+	// e.g. during a snapshot revert. So the rebuilding lvol of a volume whose name contains this infix is kept too.
+	isSnapshotLvol, _ := regexp.MatchString("-r-[a-zA-Z0-9]{8}-snap-", lvolName)
+	return !isSnapshotLvol
+}
+
+// isDegradedReplicaHead checks if the lvol is a replica head whose external snapshot is gone. A degraded snapshot
+// lvol, whose snapshot name may look like a replica name, is not a replica head. Check its owner as well as the
+// snapshot flag, since a snapshot without clones is not reported as a snapshot after the lvstore is reloaded.
+func isDegradedReplicaHead(lvol *spdktypes.LvolInfo, lvolList []spdktypes.LvolInfo) bool {
+	if !lvol.IsDegraded || lvol.IsSnapshot || !IsProbablyReplicaName(lvol.Name) {
+		return false
+	}
+	for idx := range lvolList {
+		if lvolList[idx].Lvs.UUID == lvol.Lvs.UUID && IsReplicaSnapshotLvol(lvolList[idx].Name, lvol.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasDegradedReplicaLvol checks if the replica has a degraded head or snapshot lvol, which has no bdev.
+func hasDegradedReplicaLvol(replicaName string, lvolList []spdktypes.LvolInfo) bool {
+	for idx := range lvolList {
+		if lvolList[idx].IsDegraded && (lvolList[idx].Name == replicaName || IsReplicaSnapshotLvol(replicaName, lvolList[idx].Name)) {
+			return true
+		}
+	}
+	return false
+}
+
+// getReplicaNameFromHeadlessSnapshotLvol returns the replica name if the lvol is a replica snapshot lvol
+// <replica>-snap-<snapshot> and no lvol of the lvstore is the replica head. The lvol name must contain one replica
+// name only. Otherwise, the lvol may belong to the replica of a volume whose name contains a replica name.
+func getReplicaNameFromHeadlessSnapshotLvol(lvolName, lvsUUID string, lvolList []spdktypes.LvolInfo) string {
+	if _, _, err := ParseShardLvolName(lvolName); err == nil || types.IsBackingImageSnapLvolName(lvolName) || types.IsBackingImageTempHead(lvolName) {
+		return ""
+	}
+	locs := regexp.MustCompile("-r-[a-zA-Z0-9]{8}").FindAllStringIndex(lvolName, -1)
+	if len(locs) != 1 || locs[0][0] == 0 || !IsReplicaSnapshotLvol(lvolName[:locs[0][1]], lvolName) {
+		return ""
+	}
+	replicaName := lvolName[:locs[0][1]]
+	for idx := range lvolList {
+		if lvolList[idx].Lvs.UUID == lvsUUID && lvolList[idx].Name == replicaName {
+			return ""
+		}
+	}
+	return replicaName
+}
+
+// detectReplicasWithoutHeadBdev caches the replicas that have a degraded head lvol or have no head lvol, so that they
+// can be cleaned up or reported as orphans.
+func (s *Server) detectReplicasWithoutHeadBdev(state *verifyState, lvolList []spdktypes.LvolInfo) {
+	// While a disk is being created, the lvols of its lvstore are opened one by one and the ones not opened yet are
+	// not listed, so a replica without the head lvol in the list may be a healthy one. Check it after the disk is
+	// ready.
+	if state.isDiskCreating {
+		return
+	}
+
+	// A replica head whose external snapshot is gone, e.g. the head left by an interrupted rebuilding, is degraded
+	// and has no bdev.
+	for _, lvol := range lvolList {
+		if !isDegradedReplicaHead(&lvol, lvolList) || state.replicaMap[lvol.Name] != nil {
+			continue
+		}
+		state.replicaMap[lvol.Name] = NewReplica(s.ctx, lvol.Name, lvol.Lvs.Name, lvol.Lvs.UUID, 0, true, s.updateChs[types.InstanceTypeReplica], s.newServiceClient)
+		state.replicaMapForSync[lvol.Name] = state.replicaMap[lvol.Name]
+		logrus.Infof("Detected one possible existing replica %s(%s) with a degraded head lvol on disk %s(%s)", lvol.Alias, lvol.UUID, lvol.Lvs.Name, lvol.Lvs.UUID)
+	}
+
+	// A replica snapshot lvol, degraded or not, can be left without the replica head, e.g. by a replica deletion that
+	// removed the head only.
+	for _, lvol := range lvolList {
+		replicaName := getReplicaNameFromHeadlessSnapshotLvol(lvol.Name, lvol.Lvs.UUID, lvolList)
+		if replicaName == "" || state.replicaMap[replicaName] != nil {
+			continue
+		}
+		state.replicaMap[replicaName] = NewReplica(s.ctx, replicaName, lvol.Lvs.Name, lvol.Lvs.UUID, 0, true, s.updateChs[types.InstanceTypeReplica], s.newServiceClient)
+		state.replicaMapForSync[replicaName] = state.replicaMap[replicaName]
+		logrus.Infof("Detected one possible existing replica %s without the head lvol by its snapshot lvol %s(%s) on disk %s(%s)", replicaName, lvol.Alias, lvol.UUID, lvol.Lvs.Name, lvol.Lvs.UUID)
+	}
+}
+
 func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 	bdevList, err := state.spdkClient.BdevGetBdevs("", 0)
 	if err != nil {
@@ -512,6 +619,13 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 		}
 		if IsRebuildingLvol(lvolName) {
 			if state.replicaMap[GetReplicaNameFromRebuildingLvolName(lvolName)] != nil {
+				continue
+			}
+			if isOrphanRebuildingLvol(lvolName, state.replicaMap, bdevLvolMap) {
+				logrus.Infof("Found one orphan rebuilding lvol %v(%v) while there is no replica record or head bdev in the server", lvolName, bdevLvol.UUID)
+				if _, err := state.spdkClient.BdevLvolDelete(bdevLvol.UUID); err != nil && !jsonrpc.IsJSONRPCRespErrorNoSuchDevice(err) {
+					logrus.WithError(err).Warnf("Failed to clean up orphan rebuilding lvol %v", lvolName)
+				}
 				continue
 			}
 		}
@@ -568,6 +682,13 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 		}
 	}
 
+	// The degraded lvols have no bdev. List all the lvols to find them.
+	lvolList, err := state.spdkClient.BdevLvolGetLvols("", "")
+	if err != nil {
+		return err
+	}
+	s.detectReplicasWithoutHeadBdev(state, lvolList)
+
 	// Remove replicas from the cache if their lvol bdevs are gone.
 	for replicaName, r := range state.replicaMap {
 		// Try the best to avoid eliminating broken replicas or rebuilding replicas
@@ -582,7 +703,8 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 					break
 				}
 			}
-			if noReplicaLvol {
+			// A degraded lvol has no bdev. Keep the replica until its degraded head and snapshot lvols are deleted.
+			if noReplicaLvol && !hasDegradedReplicaLvol(r.Name, lvolList) {
 				delete(state.replicaMap, replicaName)
 				delete(state.replicaMapForSync, replicaName)
 			}

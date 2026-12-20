@@ -1715,7 +1715,7 @@ func (s *TestSuite) TestRuntimeMonitoringVerifyStaleCacheRemoval(c *C) {
 }
 
 func (s *TestSuite) TestRuntimeMonitoringVerifySkipRebuildingAndCloningLvol(c *C) {
-	fmt.Println("Testing runtime monitoring verify() skips rebuilding and cloning lvols")
+	fmt.Println("Testing runtime monitoring verify() does not take rebuilding and cloning lvols as replicas, and deletes the orphan rebuilding lvol")
 	withRuntimeMonitoringTestEnv(c, "aio", func(env *runtimeMonitoringTestEnv) {
 		baseReplicaName := fmt.Sprintf("matrix-r-%s", strings.ReplaceAll(util.UUID(), "-", "")[:8])
 		rebuildingLvolName := server.GetReplicaRebuildingLvolName(baseReplicaName)
@@ -1739,6 +1739,19 @@ func (s *TestSuite) TestRuntimeMonitoringVerifySkipRebuildingAndCloningLvol(c *C
 					}
 					return err
 				}
+			}
+			return nil
+		})
+		c.Assert(err, IsNil)
+
+		// The rebuilding lvol without the replica is deleted. The cloning lvol is kept.
+		err = retry.New(monitoringRetryOpts(env.ctx, 8)...).Do(func() error {
+			lvolList, err := env.rawSPDKCli.BdevLvolGetLvols("", "")
+			if err != nil {
+				return err
+			}
+			if len(lvolList) != 1 || lvolList[0].Name != cloningLvolName {
+				return fmt.Errorf("expected the cloning lvol %s only, got %+v", cloningLvolName, lvolList)
 			}
 			return nil
 		})
@@ -1774,6 +1787,257 @@ func (s *TestSuite) TestRuntimeMonitoringVerifyCleanupOrphanBackingImageTempHead
 			return nil
 		})
 		c.Assert(err, IsNil)
+	})
+}
+
+func (s *TestSuite) TestRuntimeMonitoringVerifyDegradedReplicaHead(c *C) {
+	fmt.Println("Testing runtime monitoring verify() detects a replica with a degraded head or snapshot lvol and deletes all its lvols")
+	withRuntimeMonitoringTestEnv(c, "aio", func(env *runtimeMonitoringTestEnv) {
+		replicaName := fmt.Sprintf("matrix-r-%s", strings.ReplaceAll(util.UUID(), "-", "")[:8])
+		snapLvolName := server.GetReplicaSnapshotLvolName(replicaName, "snap1")
+		// A snapshot lvol without clones is not reported as a snapshot after the lvstore is reloaded. Simulate it
+		// with one more clone of the external snapshot. Its snapshot name looks like a replica name.
+		childlessSnapLvolName := server.GetReplicaSnapshotLvolName(replicaName, "snap2-r-12345678")
+		degradedLvolNames := []string{replicaName, snapLvolName, childlessSnapLvolName}
+		// The rebuilt snapshot lvol and the clone entrypoint lvols are not degraded.
+		rebuiltSnapLvolName := server.GetReplicaSnapshotLvolName(replicaName, "snap3")
+		cloneEntrypointLvolName := server.GetCloneEntrypointLvolName(replicaName, "snap3")
+		// A clone replica of another volume is cloned from this clone entrypoint lvol.
+		activeCloneEntrypointLvolName := server.GetCloneEntrypointLvolName(replicaName, "snap4")
+		cloneReplicaName := fmt.Sprintf("matrix-r-%s", strings.ReplaceAll(util.UUID(), "-", "")[:8])
+		cloneReplicaAlias := fmt.Sprintf("%s/%s", env.disk.Name, cloneReplicaName)
+		lvolNames := append([]string{rebuiltSnapLvolName, cloneEntrypointLvolName, activeCloneEntrypointLvolName}, degradedLvolNames...)
+		// Another replica is left with a degraded snapshot lvol only.
+		headlessReplicaName := fmt.Sprintf("matrix-r-%s", strings.ReplaceAll(util.UUID(), "-", "")[:8])
+		headlessSnapLvolName := server.GetReplicaSnapshotLvolName(headlessReplicaName, "snap1")
+
+		esnapBdevName := "test-esnap"
+		esnapPath := filepath.Join("/tmp", esnapBdevName)
+		f, err := os.Create(esnapPath)
+		c.Assert(err, IsNil)
+		defer func() {
+			_ = os.RemoveAll(esnapPath)
+		}()
+		err = f.Close()
+		c.Assert(err, IsNil)
+		err = os.Truncate(esnapPath, int64(defaultTestLvolSize))
+		c.Assert(err, IsNil)
+
+		_, err = env.rawSPDKCli.BdevAioCreate(esnapPath, esnapBdevName, uint64(defaultTestBlockSize))
+		c.Assert(err, IsNil)
+		defer func() {
+			for _, name := range []string{cloneReplicaName, headlessReplicaName, replicaName} {
+				_ = env.spdkCli.ReplicaDelete(name, true)
+			}
+			for _, name := range append([]string{cloneReplicaName, headlessSnapLvolName}, lvolNames...) {
+				_, _ = env.rawSPDKCli.BdevLvolDelete(fmt.Sprintf("%s/%s", env.disk.Name, name))
+			}
+			_, _ = env.rawSPDKCli.BdevAioDelete(esnapBdevName)
+		}()
+
+		_, err = env.rawSPDKCli.BdevLvolCloneBdev(esnapBdevName, env.disk.Name, replicaName)
+		c.Assert(err, IsNil)
+		_, err = env.rawSPDKCli.BdevLvolSnapshot(fmt.Sprintf("%s/%s", env.disk.Name, replicaName), snapLvolName, nil)
+		c.Assert(err, IsNil)
+		_, err = env.rawSPDKCli.BdevLvolCloneBdev(esnapBdevName, env.disk.Name, childlessSnapLvolName)
+		c.Assert(err, IsNil)
+		_, err = env.rawSPDKCli.BdevLvolCloneBdev(esnapBdevName, env.disk.Name, headlessSnapLvolName)
+		c.Assert(err, IsNil)
+		for _, name := range []string{rebuiltSnapLvolName, cloneEntrypointLvolName, cloneReplicaName} {
+			_, err = env.rawSPDKCli.BdevLvolCreate("", env.disk.Uuid, name, util.BytesToMiB(defaultTestLvolSize), "", true)
+			c.Assert(err, IsNil)
+		}
+		_, err = env.rawSPDKCli.BdevLvolSnapshot(cloneReplicaAlias, activeCloneEntrypointLvolName, nil)
+		c.Assert(err, IsNil)
+
+		// Reload the lvstore without the external snapshot, as an interrupted rebuilding does.
+		err = env.spdkCli.DiskDelete(defaultTestDiskName, env.disk.Uuid, env.disk.Path, "aio")
+		c.Assert(err, IsNil)
+		_, err = env.rawSPDKCli.BdevAioDelete(esnapBdevName)
+		c.Assert(err, IsNil)
+		err = retry.New(monitoringRetryOpts(env.ctx, 8)...).Do(func() error {
+			if _, err := env.spdkCli.ReplicaGet(replicaName); !isReplicaNotFound(err) {
+				return fmt.Errorf("replica %s still exists in cache: %v", replicaName, err)
+			}
+			return nil
+		})
+		c.Assert(err, IsNil)
+		_, err = env.spdkCli.DiskCreate(defaultTestDiskName, env.disk.Uuid, env.disk.Path, "aio", int64(defaultTestBlockSize))
+		c.Assert(err, IsNil)
+		_, err = waitForDiskReady(env.ctx, env.spdkCli, env.disk.Path, "aio")
+		c.Assert(err, IsNil)
+
+		lvolList, err := env.rawSPDKCli.BdevLvolGetLvols("", "")
+		c.Assert(err, IsNil)
+		degradedLvolCount := 0
+		for _, lvol := range lvolList {
+			if lvol.IsDegraded && server.IsReplicaLvol(replicaName, lvol.Name) {
+				degradedLvolCount++
+			}
+		}
+		c.Assert(degradedLvolCount, Equals, len(degradedLvolNames))
+
+		for _, name := range []string{replicaName, headlessReplicaName} {
+			err = retry.New(monitoringRetryOpts(env.ctx, 8)...).Do(func() error {
+				replica, err := env.spdkCli.ReplicaGet(name)
+				if err != nil {
+					return err
+				}
+				if replica.State != types.InstanceStateError {
+					return fmt.Errorf("replica %s state is %s, expected %s", replica.Name, replica.State, types.InstanceStateError)
+				}
+				return nil
+			})
+			c.Assert(err, IsNil)
+		}
+		_, err = env.spdkCli.ReplicaGet(childlessSnapLvolName)
+		c.Assert(isReplicaNotFound(err), Equals, true)
+
+		// The deletion is refused while the clone replica exists. The childless clone entrypoint lvol can be deleted
+		// by the replica sync. The others must be kept.
+		err = env.spdkCli.ReplicaDelete(replicaName, true)
+		c.Assert(err, NotNil)
+		c.Assert(strings.Contains(err.Error(), "active clone replicas"), Equals, true, Commentf("unexpected error: %v", err))
+		lvolList, err = env.rawSPDKCli.BdevLvolGetLvols("", "")
+		c.Assert(err, IsNil)
+		keptLvolCount := 0
+		for _, lvol := range lvolList {
+			if server.IsReplicaLvol(replicaName, lvol.Name) && lvol.Name != cloneEntrypointLvolName {
+				keptLvolCount++
+			}
+		}
+		c.Assert(keptLvolCount, Equals, len(lvolNames)-1)
+
+		for _, name := range []string{cloneReplicaName, headlessReplicaName, replicaName} {
+			err = env.spdkCli.ReplicaDelete(name, true)
+			c.Assert(err, IsNil)
+			_, err = env.spdkCli.ReplicaGet(name)
+			c.Assert(isReplicaNotFound(err), Equals, true)
+		}
+		lvolList, err = env.rawSPDKCli.BdevLvolGetLvols("", "")
+		c.Assert(err, IsNil)
+		c.Assert(len(lvolList), Equals, 0, Commentf("lvols %+v still exist", lvolList))
+	})
+}
+
+func (s *TestSuite) TestRuntimeMonitoringVerifyHeadlessReplicaSnapshot(c *C) {
+	fmt.Println("Testing runtime monitoring verify() detects a replica by its snapshot lvol without the head and deletes all its lvols")
+	withRuntimeMonitoringTestEnv(c, "aio", func(env *runtimeMonitoringTestEnv) {
+		replicaName := fmt.Sprintf("matrix-r-%s", strings.ReplaceAll(util.UUID(), "-", "")[:8])
+		headAlias := fmt.Sprintf("%s/%s", env.disk.Name, replicaName)
+		snapLvolNames := []string{
+			server.GetReplicaSnapshotLvolName(replicaName, "snap1"),
+			server.GetReplicaSnapshotLvolName(replicaName, "snap2"),
+		}
+
+		_, err := env.rawSPDKCli.BdevLvolCreate("", env.disk.Uuid, replicaName, util.BytesToMiB(defaultTestLvolSize), "", true)
+		c.Assert(err, IsNil)
+		defer func() {
+			_ = env.spdkCli.ReplicaDelete(replicaName, true)
+			_, _ = env.rawSPDKCli.BdevLvolDelete(headAlias)
+			for idx := len(snapLvolNames) - 1; idx >= 0; idx-- {
+				_, _ = env.rawSPDKCli.BdevLvolDelete(fmt.Sprintf("%s/%s", env.disk.Name, snapLvolNames[idx]))
+			}
+		}()
+		for _, name := range snapLvolNames {
+			_, err = env.rawSPDKCli.BdevLvolSnapshot(headAlias, name, nil)
+			c.Assert(err, IsNil)
+		}
+		waitForReplicaState := func(state string) {
+			err := retry.New(monitoringRetryOpts(env.ctx, 8)...).Do(func() error {
+				replica, err := env.spdkCli.ReplicaGet(replicaName)
+				if err != nil {
+					return err
+				}
+				if replica.State != state {
+					return fmt.Errorf("replica %s state is %s, expected %s", replica.Name, replica.State, state)
+				}
+				return nil
+			})
+			c.Assert(err, IsNil)
+		}
+		waitForReplicaState(types.InstanceStateStopped)
+
+		// Delete the head only, then reload the lvstore to drop the replica record.
+		_, err = env.rawSPDKCli.BdevLvolDelete(headAlias)
+		c.Assert(err, IsNil)
+		err = env.spdkCli.DiskDelete(defaultTestDiskName, env.disk.Uuid, env.disk.Path, "aio")
+		c.Assert(err, IsNil)
+		err = retry.New(monitoringRetryOpts(env.ctx, 8)...).Do(func() error {
+			if _, err := env.spdkCli.ReplicaGet(replicaName); !isReplicaNotFound(err) {
+				return fmt.Errorf("replica %s still exists in cache: %v", replicaName, err)
+			}
+			return nil
+		})
+		c.Assert(err, IsNil)
+		_, err = env.spdkCli.DiskCreate(defaultTestDiskName, env.disk.Uuid, env.disk.Path, "aio", int64(defaultTestBlockSize))
+		c.Assert(err, IsNil)
+		_, err = waitForDiskReady(env.ctx, env.spdkCli, env.disk.Path, "aio")
+		c.Assert(err, IsNil)
+
+		waitForReplicaState(types.InstanceStateError)
+
+		err = env.spdkCli.ReplicaDelete(replicaName, true)
+		c.Assert(err, IsNil)
+		lvolList, err := env.rawSPDKCli.BdevLvolGetLvols("", "")
+		c.Assert(err, IsNil)
+		c.Assert(len(lvolList), Equals, 0, Commentf("lvols %+v still exist", lvolList))
+		_, err = env.spdkCli.ReplicaGet(replicaName)
+		c.Assert(isReplicaNotFound(err), Equals, true)
+	})
+}
+
+func (s *TestSuite) TestRuntimeMonitoringReplicaDeleteSkipsOtherLvstores(c *C) {
+	fmt.Println("Testing replica deletion skips the lvols in the other lvstores")
+	withRuntimeMonitoringTestEnv(c, "aio", func(env *runtimeMonitoringTestEnv) {
+		replicaName := fmt.Sprintf("matrix-r-%s", strings.ReplaceAll(util.UUID(), "-", "")[:8])
+		// The replica of another volume in another lvstore, whose name has the replica name as the prefix.
+		otherReplicaName := fmt.Sprintf("%s-copy-r-12345678", replicaName)
+		otherLvsName := "test-disk-other"
+		otherDiskPath := filepath.Join("/tmp", otherLvsName)
+
+		f, err := os.Create(otherDiskPath)
+		c.Assert(err, IsNil)
+		defer func() {
+			_ = os.RemoveAll(otherDiskPath)
+		}()
+		err = f.Close()
+		c.Assert(err, IsNil)
+		err = os.Truncate(otherDiskPath, int64(defaultTestLargeLvolSize))
+		c.Assert(err, IsNil)
+
+		_, err = env.rawSPDKCli.BdevAioCreate(otherDiskPath, otherLvsName, uint64(defaultTestBlockSize))
+		c.Assert(err, IsNil)
+		defer func() {
+			_ = env.spdkCli.ReplicaDelete(replicaName, true)
+			_, _ = env.rawSPDKCli.BdevLvolDelete(fmt.Sprintf("%s/%s", env.disk.Name, replicaName))
+			_, _ = env.rawSPDKCli.BdevAioDelete(otherLvsName)
+		}()
+		_, err = env.rawSPDKCli.BdevLvolCreateLvstore(otherLvsName, otherLvsName, uint32(helpertypes.MiB))
+		c.Assert(err, IsNil)
+		_, err = env.rawSPDKCli.BdevLvolCreate(otherLvsName, "", otherReplicaName, util.BytesToMiB(defaultTestLvolSize), "", true)
+		c.Assert(err, IsNil)
+		_, err = env.rawSPDKCli.BdevLvolCreate("", env.disk.Uuid, replicaName, util.BytesToMiB(defaultTestLvolSize), "", true)
+		c.Assert(err, IsNil)
+
+		err = retry.New(monitoringRetryOpts(env.ctx, 8)...).Do(func() error {
+			replica, err := env.spdkCli.ReplicaGet(replicaName)
+			if err != nil {
+				return err
+			}
+			if replica.State != types.InstanceStateStopped {
+				return fmt.Errorf("replica %s state is %s, expected %s", replica.Name, replica.State, types.InstanceStateStopped)
+			}
+			return nil
+		})
+		c.Assert(err, IsNil)
+
+		err = env.spdkCli.ReplicaDelete(replicaName, true)
+		c.Assert(err, IsNil)
+		lvolList, err := env.rawSPDKCli.BdevLvolGetLvols("", "")
+		c.Assert(err, IsNil)
+		c.Assert(len(lvolList), Equals, 1)
+		c.Assert(lvolList[0].Alias, Equals, fmt.Sprintf("%s/%s", otherLvsName, otherReplicaName))
 	})
 }
 
