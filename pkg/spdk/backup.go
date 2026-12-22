@@ -127,11 +127,17 @@ func NewBackup(spdkClient *spdkclient.Client, backupName, volumeName, snapshotNa
 	}, nil
 }
 
+// Overridable in tests so ReplicaBackupCreate can be checked without SPDK or POD_IP.
+var newBackupFn = NewBackup
+
+// Overridable in tests so backup creation can be checked for the encryption config it forwards.
+var createDeltaBlockBackupFn = backupstore.CreateDeltaBlockBackup
+
 // BackupCreate creates the backup
 func (b *Backup) BackupCreate(config *backupstore.DeltaBackupConfig) error {
 	b.log.Info("Creating backup")
 
-	isIncremental, err := backupstore.CreateDeltaBlockBackup(b.Name, config)
+	isIncremental, err := createDeltaBlockBackupFn(b.Name, config)
 	if err != nil {
 		return err
 	}
