@@ -66,10 +66,6 @@ github.com/longhorn/backupstore v0.0.0-20261222033042-beceb3f441c6 h1:Emv3x/PBOQ
 github.com/longhorn/backupstore v0.0.0-20261222033042-beceb3f441c6/go.mod h1:I8CXacJVwNycQ2D76dZ/hRQT6DwTYrIjQNPrtu8PQQw=
 github.com/longhorn/go-common-libs v0.0.0-20261114062950-d3ec8b4403d1 h1:NfKFCNFsGaeyAZDlE2cVpEw2wY3khV9MDGhf66iSskw=
 github.com/longhorn/go-common-libs v0.0.0-20261114062950-d3ec8b4403d1/go.mod h1:Jfdw0VI/E9V3O2OwZ/IE2BPOLpkvANi9oz+VSMTyv60=
-github.com/longhorn/go-spdk-helper v0.16.0 h1:hWlN27bqWHFlNbdqEHrb3ELgQsgTnHxZsYyo4ClroWw=
-github.com/longhorn/go-spdk-helper v0.16.0/go.mod h1:HQPpkGqM+akYI8z7GNRBgrNwVVwrRx9xnuF12p4Uw9I=
-github.com/longhorn/types v0.0.0-20261030035820-c6ac902022cf h1:yY4WuDKME+/QCn2YL+k32A+z0jQl0GClYQUOdGH5NZk=
-github.com/longhorn/types v0.0.0-20261030035820-c6ac902022cf/go.mod h1:/B7OfEhPyhWGNjtfuJr7/zUT9GUArLzIo2u8SvM/pIg=
 github.com/matttproud/golang_protobuf_extensions v1.0.1/go.mod h1:D8He9yQNgCq6Z5Ld7szi9bcBfOoFv/3dc6xSMkL2PC0=
 github.com/minio/sio v0.5.1 h1:sqtImrnCSHbDqO/lVy3tfbsctHzfelDv3NbXWEVcWT8=
 github.com/minio/sio v0.5.1/go.mod h1:4ANoe4CCXqnt1FCiLM0+vlBUhhWZzVOhYCz0069KtFc=

@@ -94,6 +94,13 @@ var (
 	serverBdevLvolGetLvstore = func(cli *spdkclient.Client, lvsName, uuid string) ([]spdktypes.LvstoreInfo, error) {
 		return cli.BdevLvolGetLvstore(lvsName, uuid)
 	}
+
+	sharedBlockNvmfSubsystemGetControllers = func(cli *spdkclient.Client, nqn string) ([]spdktypes.NvmfSubsystemController, error) {
+		return cli.NvmfSubsystemGetControllers(nqn, "")
+	}
+	sharedBlockNvmfSubsystemAllowAnyHost = func(cli *spdkclient.Client, nqn string, allowAnyHost bool) (bool, error) {
+		return cli.NvmfSubsystemAllowAnyHost(nqn, allowAnyHost)
+	}
 )
 
 var _ backingImageServiceClient = (*lhclient.SPDKClient)(nil)

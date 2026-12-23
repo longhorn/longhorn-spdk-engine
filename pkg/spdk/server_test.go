@@ -252,7 +252,7 @@ func (s *TestSuite) TestRecoverEngineFrontendsIPFamily(c *C) {
 		comment := Commentf("test case: %s", name)
 
 		metadataDir := c.MkDir()
-		record := NewEngineFrontend("ef-a", "engine-a", "vol-a", types.FrontendSPDKTCPNvmf, 1<<20, 0, 0, make(chan any, 1), nil)
+		record := NewEngineFrontend("ef-a", "engine-a", "vol-a", types.FrontendSPDKTCPNvmf, 1<<20, 0, 0, make(chan any, 1), nil, false)
 		record.NvmeTcpFrontend.TargetIP = tc.targetIP
 		record.NvmeTcpFrontend.TargetPort = 20001
 		record.NvmeTCPPathMap = map[string]*NvmeTCPPath{

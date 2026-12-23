@@ -65,7 +65,7 @@ func (s *TestSuite) TestEngineFrontendCreateIPFamily(c *C) {
 		comment := Commentf("test case: %s", name)
 
 		updateCh := make(chan any, 10)
-		pending := NewEngineFrontend("ef-a", "engine-old", "vol-a", lhtypes.FrontendSPDKTCPNvmf, 1024, 0, 0, updateCh, nil)
+		pending := NewEngineFrontend("ef-a", "engine-old", "vol-a", lhtypes.FrontendSPDKTCPNvmf, 1024, 0, 0, updateCh, nil, false)
 		srv := &Server{
 			ipFamily: tc.serverFamily,
 			engineFrontendMap: map[string]*EngineFrontend{
