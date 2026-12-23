@@ -3,11 +3,17 @@ package spdk
 import (
 	"context"
 	"fmt"
+	"sync"
+	"time"
 
 	. "gopkg.in/check.v1"
 
+	grpccodes "google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
+
 	"github.com/longhorn/types/pkg/generated/spdkrpc"
 
+	commonbitmap "github.com/longhorn/go-common-libs/bitmap"
 	commonnet "github.com/longhorn/go-common-libs/net"
 	spdkclient "github.com/longhorn/go-spdk-helper/pkg/spdk/client"
 	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
@@ -198,4 +204,141 @@ func (s *TestSuite) TestGetOrCreateShardUsesServerIPFamily(c *C) {
 	c.Assert(err, IsNil)
 	c.Assert(shard, NotNil)
 	c.Assert(shard.ipFamily, Equals, serverFamily)
+}
+
+type shardCreateResult struct {
+	ret *spdkrpc.Shard
+	err error
+}
+
+func waitShardCreateResult(c *C, ch <-chan shardCreateResult, name string) shardCreateResult {
+	select {
+	case res := <-ch:
+		return res
+	case <-time.After(5 * time.Second):
+		c.Fatalf("request %s did not return", name)
+		return shardCreateResult{}
+	}
+}
+
+// Two ShardCreate requests for the same shard, the second arriving while the
+// first is still inside Shard.Create. Without shardCreateLock each request
+// builds its own record, the second fails on the existing lvol, and its
+// deferred store replaces the running shard with an Error record.
+func (s *TestSuite) TestServerShardCreateConcurrentRequestsShareRecord(c *C) {
+	fmt.Println("Testing Server.ShardCreate serializes concurrent requests for the same shard")
+
+	origGetLvstore, origLvolCreate, origGetIP, origExpose := serverBdevLvolGetLvstore, shardBdevLvolCreate, shardGetIPForPod, shardStartExposeBdev
+	defer func() {
+		serverBdevLvolGetLvstore, shardBdevLvolCreate, shardGetIPForPod, shardStartExposeBdev = origGetLvstore, origLvolCreate, origGetIP, origExpose
+	}()
+
+	serverBdevLvolGetLvstore = func(cli *spdkclient.Client, lvsName, uuid string) ([]spdktypes.LvstoreInfo, error) {
+		return []spdktypes.LvstoreInfo{{Name: "lvs-a", UUID: "lvs-uuid-a"}}, nil
+	}
+	shardGetIPForPod = func(commonnet.IPFamily) (string, error) { return "10.0.0.1", nil }
+	shardStartExposeBdev = func(*spdkclient.Client, string, string, string, string, string) error { return nil }
+
+	// The first lvol create signals that it has been entered and then blocks
+	// until released, holding request A inside Shard.Create. A second create
+	// for the same lvol name fails like SPDK does.
+	var (
+		lvolCreateMu    sync.Mutex
+		lvolCreateCalls int
+		lvolNames       = map[string]bool{}
+	)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	shardBdevLvolCreate = func(cli *spdkclient.Client, lvsUUID, lvolName string, sizeInMib uint64) (string, error) {
+		lvolCreateMu.Lock()
+		lvolCreateCalls++
+		call := lvolCreateCalls
+		exists := lvolNames[lvolName]
+		lvolNames[lvolName] = true
+		lvolCreateMu.Unlock()
+
+		if exists {
+			return "", fmt.Errorf("lvol with name %s already exists", lvolName)
+		}
+		if call == 1 {
+			close(entered)
+			select {
+			case <-release:
+			case <-time.After(5 * time.Second):
+				return "", fmt.Errorf("timed out waiting for release")
+			}
+		}
+		return "uuid-" + lvolName, nil
+	}
+
+	portAllocator, err := commonbitmap.NewBitmap(20001, 20002)
+	c.Assert(err, IsNil)
+	srv := &Server{
+		shardMap:      map[string]*Shard{},
+		portAllocator: portAllocator,
+		updateChs: map[lhtypes.InstanceType]chan any{
+			lhtypes.InstanceTypeShard: make(chan any, 4),
+		},
+	}
+	newReq := func() *spdkrpc.ShardCreateRequest {
+		return &spdkrpc.ShardCreateRequest{
+			VolumeName: "vol-a",
+			SlotIndex:  0,
+			SizeBytes:  100 * 1024 * 1024,
+			LvsName:    "lvs-a",
+			LvsUuid:    "lvs-uuid-a",
+		}
+	}
+
+	resA := make(chan shardCreateResult, 1)
+	go func() {
+		ret, err := srv.ShardCreate(context.Background(), newReq())
+		resA <- shardCreateResult{ret: ret, err: err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		c.Fatal("request A did not reach lvol create")
+	}
+
+	resB := make(chan shardCreateResult, 1)
+	go func() {
+		ret, err := srv.ShardCreate(context.Background(), newReq())
+		resB <- shardCreateResult{ret: ret, err: err}
+	}()
+	// Give B time to reach the create lock, or lvol create without the fix,
+	// before A is allowed to finish.
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+
+	a := waitShardCreateResult(c, resA, "A")
+	b := waitShardCreateResult(c, resB, "B")
+
+	c.Assert(a.err, IsNil)
+	c.Assert(a.ret, NotNil)
+	c.Assert(a.ret.State, Equals, spdkrpc.EcSlotState_EC_SLOT_STATE_NORMAL)
+	c.Assert(a.ret.Port, Equals, int32(20001))
+
+	c.Assert(b.ret, IsNil)
+	c.Assert(grpcstatus.Code(b.err), Equals, grpccodes.AlreadyExists)
+
+	lvolCreateMu.Lock()
+	calls := lvolCreateCalls
+	lvolCreateMu.Unlock()
+	c.Assert(calls, Equals, 1)
+
+	srv.RLock()
+	shard := srv.shardMap[GetShardName("vol-a", 0)]
+	srv.RUnlock()
+	c.Assert(shard, NotNil)
+	shard.RLock()
+	state, port := shard.State, shard.Port
+	shard.RUnlock()
+	c.Assert(state, Equals, lhtypes.InstanceState(lhtypes.InstanceStateRunning))
+	c.Assert(port, Equals, int32(20001))
+
+	// Only one port was taken from the allocator.
+	next, _, err := portAllocator.AllocateRange(1)
+	c.Assert(err, IsNil)
+	c.Assert(next, Equals, int32(20002))
 }
