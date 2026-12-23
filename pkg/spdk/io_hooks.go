@@ -9,6 +9,7 @@ import (
 	commonns "github.com/longhorn/go-common-libs/ns"
 	spdkclient "github.com/longhorn/go-spdk-helper/pkg/spdk/client"
 	spdktypes "github.com/longhorn/go-spdk-helper/pkg/spdk/types"
+	helpertypes "github.com/longhorn/go-spdk-helper/pkg/types"
 	helperutil "github.com/longhorn/go-spdk-helper/pkg/util"
 
 	lhclient "github.com/longhorn/longhorn-spdk-engine/pkg/client"
@@ -93,6 +94,14 @@ var (
 
 	serverBdevLvolGetLvstore = func(cli *spdkclient.Client, lvsName, uuid string) ([]spdktypes.LvstoreInfo, error) {
 		return cli.BdevLvolGetLvstore(lvsName, uuid)
+	}
+
+	shardBdevLvolCreate = func(cli *spdkclient.Client, lvsUUID, lvolName string, sizeInMib uint64) (string, error) {
+		return cli.BdevLvolCreate("", lvsUUID, lvolName, sizeInMib, "", true)
+	}
+	shardGetIPForPod     = commonnet.GetIPForPodByNetworkAndFamily
+	shardStartExposeBdev = func(cli *spdkclient.Client, nqn, uuid, nguid, ip, port string) error {
+		return cli.StartExposeBdev(nqn, uuid, nguid, ip, port, helpertypes.InternalHostNQN)
 	}
 )
 
