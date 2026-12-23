@@ -36,8 +36,9 @@ type Server struct {
 	spdkrpc.UnimplementedSPDKServiceServer
 	sync.RWMutex
 
-	diskCreateLock sync.Mutex
-	hotplugActive  atomic.Bool // use atomic.Bool to avoid data races across goroutines.
+	diskCreateLock  sync.Mutex
+	shardCreateLock sync.Mutex  // taken before the server lock and the shard lock
+	hotplugActive   atomic.Bool // use atomic.Bool to avoid data races across goroutines.
 
 	// replicaMapGen is bumped (under Lock) every time replicaMap is mutated
 	// by ReplicaCreate or ReplicaDelete.  verify() captures it in

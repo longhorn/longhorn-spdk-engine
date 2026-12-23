@@ -183,7 +183,7 @@ func (s *Shard) Create(spdkClient *spdkclient.Client, superiorPortAllocator *com
 	}
 
 	if s.UUID == "" {
-		uuid, err := spdkClient.BdevLvolCreate("", s.LvsUUID, s.LvolName, util.BytesToMiB(s.SizeBytes), "", true)
+		uuid, err := shardBdevLvolCreate(spdkClient, s.LvsUUID, s.LvolName, util.BytesToMiB(s.SizeBytes))
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to create lvol for shard %s", s.Name)
 		}
@@ -194,8 +194,7 @@ func (s *Shard) Create(spdkClient *spdkclient.Client, superiorPortAllocator *com
 		return nil, err
 	}
 
-	if err := spdkClient.StartExposeBdev(s.Nqn, s.UUID, generateNGUID(s.LvolName), s.IP, strconv.Itoa(int(s.Port)),
-		helpertypes.InternalHostNQN); err != nil {
+	if err := shardStartExposeBdev(spdkClient, s.Nqn, s.UUID, generateNGUID(s.LvolName), s.IP, strconv.Itoa(int(s.Port))); err != nil {
 		return nil, errors.Wrapf(err, "failed to expose bdev for shard %s", s.Name)
 	}
 
@@ -443,9 +442,9 @@ func (s *Shard) validateAndSyncLvstore(spdkClient *spdkclient.Client) error {
 	)
 
 	if s.LvsUUID != "" {
-		lvsList, err = spdkClient.BdevLvolGetLvstore("", s.LvsUUID)
+		lvsList, err = serverBdevLvolGetLvstore(spdkClient, "", s.LvsUUID)
 	} else if s.LvsName != "" {
-		lvsList, err = spdkClient.BdevLvolGetLvstore(s.LvsName, "")
+		lvsList, err = serverBdevLvolGetLvstore(spdkClient, s.LvsName, "")
 	}
 	if err != nil {
 		return err
@@ -471,7 +470,7 @@ func (s *Shard) validateAndSyncLvstore(spdkClient *spdkclient.Client) error {
 // shard serves one target, so it always uses one port and does not use the
 // request's port_count.
 func (s *Shard) prepareIPAndPort(superiorPortAllocator *commonbitmap.Bitmap) error {
-	podIP, err := commonnet.GetIPForPodByNetworkAndFamily(s.ipFamily)
+	podIP, err := shardGetIPForPod(s.ipFamily)
 	if err != nil {
 		return err
 	}

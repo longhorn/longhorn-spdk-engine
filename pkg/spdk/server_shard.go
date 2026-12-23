@@ -26,6 +26,11 @@ func (s *Server) ShardCreate(ctx context.Context, req *spdkrpc.ShardCreateReques
 		return nil, grpcstatus.Error(grpccodes.InvalidArgument, "size is required")
 	}
 
+	// A concurrent request for the same shard waits here until this one has
+	// stored its record, then reuses it instead of creating its own.
+	s.shardCreateLock.Lock()
+	defer s.shardCreateLock.Unlock()
+
 	shard, err := s.getOrCreateShard(req)
 	if err != nil {
 		return nil, err
