@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -672,4 +673,90 @@ func (s *TestSuite) TestShardCreateRemovesCreatingRecordOnFailure(c *C) {
 	c.Assert(len(server.shardCreatingMap), Equals, 0, Commentf("the creating record was not removed"))
 	// ShardCreate puts the shard in shardMap even when the creation fails.
 	c.Assert(server.shardMap[GetShardName("volume", 0)], NotNil)
+}
+
+// A second ShardCreate for the same shard, sent while the first one is still
+// running, must be rejected. If it ran, it would fail on the lvol the first
+// one already made, and then store its Error record over the running one.
+func (s *TestSuite) TestShardCreateRejectsConcurrentCreate(c *C) {
+	defer stubCreateRaceLvstore()()
+	origShardCreate := serverShardCreate
+	defer func() { serverShardCreate = origShardCreate }()
+
+	var (
+		mu    sync.Mutex
+		calls int
+	)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	releaseCreate := sync.OnceFunc(func() { close(release) })
+	defer releaseCreate()
+	serverShardCreate = func(shard *Shard, cli *spdkclient.Client, portAllocator *commonbitmap.Bitmap) (*spdkrpc.Shard, error) {
+		mu.Lock()
+		calls++
+		first := calls == 1
+		mu.Unlock()
+		if first {
+			close(entered)
+			select {
+			case <-release:
+			case <-time.After(5 * time.Second):
+				return nil, errors.New("timed out waiting for release")
+			}
+		}
+		shard.Lock()
+		shard.State = types.InstanceStateRunning
+		shard.Unlock()
+		return ServiceShardToProtoShard(shard), nil
+	}
+
+	server := newCreateRaceServer()
+	newReq := func() *spdkrpc.ShardCreateRequest {
+		return &spdkrpc.ShardCreateRequest{
+			VolumeName: "volume",
+			SlotIndex:  0,
+			SizeBytes:  1 << 20,
+			LvsName:    createRaceLvsName,
+			LvsUuid:    createRaceLvsUUID,
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := server.ShardCreate(context.Background(), newReq())
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		c.Fatalf("ShardCreate returned before the creation started: %v", err)
+	case <-time.After(5 * time.Second):
+		c.Fatal("ShardCreate did not start the creation")
+	}
+
+	// The second request must be rejected while the first one is in flight.
+	ret, err := server.ShardCreate(context.Background(), newReq())
+	c.Assert(ret, IsNil)
+	c.Assert(grpcstatus.Code(err), Equals, grpccodes.AlreadyExists, Commentf("unexpected error %v", err))
+
+	releaseCreate()
+	select {
+	case err := <-done:
+		c.Assert(err, IsNil)
+	case <-time.After(5 * time.Second):
+		c.Fatal("ShardCreate did not return after release")
+	}
+
+	mu.Lock()
+	c.Assert(calls, Equals, 1, Commentf("the creation ran %d times", calls))
+	mu.Unlock()
+
+	server.RLock()
+	defer server.RUnlock()
+	c.Assert(len(server.shardCreatingMap), Equals, 0, Commentf("the creating record was not removed"))
+	shard := server.shardMap[GetShardName("volume", 0)]
+	c.Assert(shard, NotNil)
+	shard.RLock()
+	defer shard.RUnlock()
+	c.Assert(shard.State, Equals, types.InstanceState(types.InstanceStateRunning))
 }
