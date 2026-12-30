@@ -1488,12 +1488,35 @@ func (sg *ShardGroup) ShardReplace(spdkClient *spdkclient.Client, shardName, new
 	// Point the EC slot at the new base bdev.
 	resp, err := shardGroupReplaceEcBaseBdev(spdkClient, sg.EcBdevName, replacementEndpoint.SlotIndex, bdevName)
 	if err != nil {
-		if replacementEndpoint.LocalShard != nil && !sameLocalShard {
-			if exposeErr := replacementEndpoint.LocalShard.StartExposeAfterLocalDetach(spdkClient); exposeErr != nil {
-				sg.log.WithError(exposeErr).Warnf("Failed to expose replacement shard %s again after a failed replace", shardName)
-			}
+		// The slot tells whether bdev_ec took the new base bdev before the
+		// error. bdev_ec names a base bdev by its canonical bdev name: the
+		// lvol UUID for a local shard, the nvme bdev name for a remote one.
+		expectedName := bdevName
+		if replacementEndpoint.LocalShard != nil {
+			expectedName = replacementEndpoint.LocalShard.LvolUUID()
 		}
-		return "", errors.Wrapf(err, "failed to replace base bdev at slot %d for shardgroup %s", replacementEndpoint.SlotIndex, sg.Name)
+		slot, readErr := sg.readSlotNoLock(spdkClient, replacementEndpoint.SlotIndex)
+		if readErr == nil && slot.Name == expectedName {
+			sg.log.WithError(err).Warnf("Replace of slot %d reported an error but the slot uses base bdev %s; continuing", replacementEndpoint.SlotIndex, expectedName)
+			resp.State = slot.State
+		} else {
+			// Release the replacement: expose a local shard again, or
+			// detach the NVMe-oF controller of a remote shard, or it would
+			// stay attached with no slot record pointing at it. When the
+			// slot could not be read, bdev_ec may hold the base bdev, and
+			// releasing it fails the slot again. That is acceptable: the
+			// manager deletes the replacement shard after any replace
+			// error, which fails the slot again as well.
+			if readErr != nil {
+				sg.log.WithError(readErr).Warnf("Cannot tell whether slot %d took base bdev %s after a failed replace; releasing it", replacementEndpoint.SlotIndex, bdevName)
+			}
+			if !sameLocalShard {
+				if releaseErr := sg.detachShardBaseBdev(spdkClient, replacementEndpoint); releaseErr != nil {
+					sg.log.WithError(releaseErr).Warnf("Failed to release replacement shard %s after a failed replace", shardName)
+				}
+			}
+			return "", errors.Wrapf(err, "failed to replace base bdev at slot %d for shardgroup %s", replacementEndpoint.SlotIndex, sg.Name)
+		}
 	}
 
 	// Update sg.Shards last. If attach or replace fails, the record still

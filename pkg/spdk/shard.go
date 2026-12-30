@@ -483,6 +483,14 @@ func (s *Shard) StopExposeForLocalAttach(spdkClient *spdkclient.Client, address 
 	return s.Alias, "", nil
 }
 
+// LvolUUID returns the UUID of the shard lvol, which is also the canonical
+// bdev name SPDK reports for it.
+func (s *Shard) LvolUUID() string {
+	s.RLock()
+	defer s.RUnlock()
+	return s.UUID
+}
+
 // StartExposeAfterLocalDetach exposes the shard over NVMe-oF again, undoing
 // StopExposeForLocalAttach. Call it only after the local ShardGroup has
 // closed the lvol.
