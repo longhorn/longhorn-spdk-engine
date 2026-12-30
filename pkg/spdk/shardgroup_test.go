@@ -577,3 +577,131 @@ func (s *TestSuite) TestEcBdevMayExistAfterFailedCreate(c *C) {
 		shardGroupGetEcBdevs = orig
 	}
 }
+
+// mockShardGroupReplaceSPDK replaces the SPDK calls ShardReplace makes with
+// mocks that record their arguments. The replace mock returns replaceErr, or
+// a REPLACING slot. Call the returned restore function at the end of the
+// test to put the real functions back.
+func mockShardGroupReplaceSPDK(replaceErr error) (connected, detached, replaced *[]string, restore func()) {
+	origConnect, origDetach, origReplace := shardGroupConnectNVMfBdev, shardGroupDetachNvmeController, shardGroupReplaceEcBaseBdev
+	connected, detached, replaced = &[]string{}, &[]string{}, &[]string{}
+	shardGroupConnectNVMfBdev = func(_ *spdkclient.Client, controllerName, address string, _, _ int, _ int, _ time.Duration) (string, error) {
+		*connected = append(*connected, controllerName+"@"+address)
+		return controllerName + "n1", nil
+	}
+	shardGroupDetachNvmeController = func(_ *spdkclient.Client, name string) error {
+		*detached = append(*detached, name)
+		return nil
+	}
+	shardGroupReplaceEcBaseBdev = func(_ *spdkclient.Client, _ string, slot uint32, newBdevName string) (spdktypes.BdevEcReplaceBaseBdevResponse, error) {
+		*replaced = append(*replaced, fmt.Sprintf("%d:%s", slot, newBdevName))
+		if replaceErr != nil {
+			return spdktypes.BdevEcReplaceBaseBdevResponse{}, replaceErr
+		}
+		return spdktypes.BdevEcReplaceBaseBdevResponse{Slot: slot, NewBdevName: newBdevName, State: spdktypes.BdevEcSlotStateReplacing}, nil
+	}
+	return connected, detached, replaced, func() {
+		shardGroupConnectNVMfBdev, shardGroupDetachNvmeController, shardGroupReplaceEcBaseBdev = origConnect, origDetach, origReplace
+	}
+}
+
+// newAttachedLocalShard returns a Running local shard as attachShardBaseBdev
+// leaves it: not exposed, because bdev_ec holds its lvol.
+func newAttachedLocalShard() *Shard {
+	shard := newExposedLocalShard()
+	shard.IsExposed = false
+	return shard
+}
+
+// ShardReplace attaches the replacement the way Create does: a local shard
+// is unexposed and used directly, a remote shard is connected over NVMe-oF.
+// The old shard is released the other way around: a remote controller is
+// detached, and a local shard is exposed again, because bdev_ec no longer
+// holds it. sg.Shards records the shard the slot uses afterwards.
+func (s *TestSuite) TestShardReplaceSwitchesBetweenLocalAndRemote(c *C) {
+	fmt.Println("Testing ShardReplace moves a slot between a local and a remote shard")
+
+	_, _, restoreExpose := mockShardExposeBdev(nil, nil)
+	defer restoreExpose()
+	connected, detached, replaced, restore := mockShardGroupReplaceSPDK(nil)
+	defer restore()
+
+	controllerName := GetShardLvolName("vol-a", 0)
+	localAddress, remoteAddress := "10.0.0.1:20001", "10.0.0.2:20001"
+
+	// Remote slot replaced by a local shard.
+	local := newExposedLocalShard()
+	sg := newRunningShardGroupWithSlot(&ShardEndpoint{Address: remoteAddress, SlotIndex: 0})
+	state, err := sg.ShardReplace(nil, "vol-a-0", localAddress, local)
+	c.Assert(err, IsNil)
+	c.Assert(state, Equals, string(spdktypes.BdevEcSlotStateReplacing))
+	c.Assert(*detached, DeepEquals, []string{controllerName})
+	c.Assert(*connected, HasLen, 0)
+	c.Assert(*replaced, DeepEquals, []string{"0:" + local.Alias})
+	c.Assert(local.IsExposed, Equals, false)
+	c.Assert(sg.Shards["vol-a-0"].LocalShard, Equals, local)
+	c.Assert(sg.Shards["vol-a-0"].Address, Equals, localAddress)
+
+	// Local slot replaced by a remote shard.
+	*connected, *detached, *replaced = nil, nil, nil
+	local = newAttachedLocalShard()
+	sg = newRunningShardGroupWithSlot(&ShardEndpoint{Address: localAddress, SlotIndex: 0, LocalShard: local})
+	state, err = sg.ShardReplace(nil, "vol-a-0", remoteAddress, nil)
+	c.Assert(err, IsNil)
+	c.Assert(state, Equals, string(spdktypes.BdevEcSlotStateReplacing))
+	c.Assert(*detached, HasLen, 0)
+	c.Assert(*connected, DeepEquals, []string{controllerName + "@" + remoteAddress})
+	c.Assert(*replaced, DeepEquals, []string{"0:" + controllerName + "n1"})
+	c.Assert(local.IsExposed, Equals, true)
+	c.Assert(sg.Shards["vol-a-0"].LocalShard, IsNil)
+	c.Assert(sg.Shards["vol-a-0"].Address, Equals, remoteAddress)
+}
+
+// A slot can be replaced by the local shard it already uses. The shard stays
+// unexposed: on success bdev_ec uses it again, and on failure bdev_ec may
+// still have it open.
+func (s *TestSuite) TestShardReplaceWithSameLocalShardKeepsItUnexposed(c *C) {
+	fmt.Println("Testing ShardReplace with the local shard a slot already uses leaves it unexposed")
+
+	for _, replaceErr := range []error{nil, fmt.Errorf("replace failed")} {
+		_, started, restoreExpose := mockShardExposeBdev(nil, nil)
+		_, _, replaced, restore := mockShardGroupReplaceSPDK(replaceErr)
+
+		local := newAttachedLocalShard()
+		sg := newRunningShardGroupWithSlot(&ShardEndpoint{Address: "10.0.0.1:20001", SlotIndex: 0, LocalShard: local})
+		_, err := sg.ShardReplace(nil, "vol-a-0", "10.0.0.1:20001", local)
+
+		c.Assert(err == nil, Equals, replaceErr == nil, Commentf("replaceErr %v", replaceErr))
+		c.Assert(*replaced, DeepEquals, []string{"0:" + local.Alias}, Commentf("replaceErr %v", replaceErr))
+		c.Assert(local.IsExposed, Equals, false, Commentf("replaceErr %v", replaceErr))
+		c.Assert(*started, HasLen, 0, Commentf("replaceErr %v", replaceErr))
+		c.Assert(sg.Shards["vol-a-0"].LocalShard, Equals, local, Commentf("replaceErr %v", replaceErr))
+		restore()
+		restoreExpose()
+	}
+}
+
+// When bdev_ec rejects the replacement, the slot keeps the shard it had. A
+// new local shard that was unexposed for the attach is exposed again, and
+// sg.Shards is not changed.
+func (s *TestSuite) TestShardReplaceFailureExposesUnusedLocalShardAgain(c *C) {
+	fmt.Println("Testing a failed ShardReplace exposes the unused new local shard again and keeps the slot record")
+
+	stopped, started, restoreExpose := mockShardExposeBdev(nil, nil)
+	defer restoreExpose()
+	_, detached, _, restore := mockShardGroupReplaceSPDK(fmt.Errorf("replace failed"))
+	defer restore()
+
+	local := newExposedLocalShard()
+	remoteAddress := "10.0.0.2:20001"
+	sg := newRunningShardGroupWithSlot(&ShardEndpoint{Address: remoteAddress, SlotIndex: 0})
+	_, err := sg.ShardReplace(nil, "vol-a-0", "10.0.0.1:20001", local)
+
+	c.Assert(err, ErrorMatches, ".*replace failed.*")
+	c.Assert(*detached, DeepEquals, []string{GetShardLvolName("vol-a", 0)})
+	c.Assert(*stopped, DeepEquals, []string{local.Nqn})
+	c.Assert(*started, DeepEquals, []string{local.Nqn})
+	c.Assert(local.IsExposed, Equals, true)
+	c.Assert(sg.Shards["vol-a-0"].LocalShard, IsNil)
+	c.Assert(sg.Shards["vol-a-0"].Address, Equals, remoteAddress)
+}
