@@ -190,6 +190,232 @@ func (s *TestSuite) TestAddUncachedLvolObjects(c *C) {
 		Commentf("shard %q is not in shardMapForSync", shardName))
 }
 
+func (s *TestSuite) TestIsOrphanRebuildingLvol(c *C) {
+	replicaMap := map[string]*Replica{
+		"vol-r-11111111": {},
+	}
+	bdevLvolMap := map[string]*spdktypes.BdevInfo{
+		"vol-r-22222222": {},
+	}
+
+	testCases := []struct {
+		lvolName string
+		expected bool
+	}{
+		// Left by an interrupted rebuilding
+		{"vol-r-aaaaaaaa-rebuilding", true},
+		// The volume name contains "-snap-"
+		{"data-snap-vol-r-aaaaaaaa-rebuilding", true},
+		// The replica record exists
+		{"vol-r-11111111-rebuilding", false},
+		// The replica head bdev exists
+		{"vol-r-22222222-rebuilding", false},
+		// Not a rebuilding lvol
+		{"vol-r-aaaaaaaa", false},
+		{"vol-r-aaaaaaaa-snap-snap1", false},
+		// Not a rebuilding lvol of a replica
+		{"vol-rebuilding", false},
+		// A snapshot lvol whose snapshot name ends with the rebuilding suffix, or the rebuilding lvol of a volume
+		// whose name contains the snapshot infix. They cannot be told apart, so the lvol is kept.
+		{"vol-r-aaaaaaaa-snap-x-r-bbbbbbbb-rebuilding", false},
+		{"vol-r-11111111-snap-x-r-bbbbbbbb-rebuilding", false},
+		// A clone entrypoint lvol whose snapshot name ends with the rebuilding suffix
+		{"vol-r-aaaaaaaa-clone-ep-x-r-bbbbbbbb-rebuilding", false},
+	}
+	for _, tc := range testCases {
+		c.Assert(isOrphanRebuildingLvol(tc.lvolName, replicaMap, bdevLvolMap), Equals, tc.expected, Commentf("lvol %v", tc.lvolName))
+	}
+}
+
+func (s *TestSuite) TestBuildDiskLvsUUIDMap(c *C) {
+	newBdev := func(name string, productName spdktypes.BdevProductName, driverSpecific *spdktypes.BdevDriverSpecific) spdktypes.BdevInfo {
+		return spdktypes.BdevInfo{
+			BdevInfoBasic:  spdktypes.BdevInfoBasic{Name: name, ProductName: productName},
+			DriverSpecific: driverSpecific,
+		}
+	}
+	bdevList := []spdktypes.BdevInfo{
+		newBdev("disk", spdktypes.BdevProductNameAio, &spdktypes.BdevDriverSpecific{Aio: &spdktypes.BdevDriverSpecificAio{}}),
+		newBdev("data-lvs", spdktypes.BdevProductNameAio, &spdktypes.BdevDriverSpecific{Aio: &spdktypes.BdevDriverSpecificAio{}}),
+		newBdev("virtio-disk", spdktypes.BdevProductNameVirtioBlk, &spdktypes.BdevDriverSpecific{}),
+		newBdev(GetShardGroupEcBdevName("vol"), spdktypes.BdevProductNameEc, &spdktypes.BdevDriverSpecific{Ec: &spdktypes.BdevEcInfo{}}),
+	}
+	lvsList := []spdktypes.LvstoreInfo{
+		{UUID: "disk-uuid", Name: "disk", BaseBdev: "disk"},
+		// A disk whose name looks like the lvstore name of a shard group
+		{UUID: "data-lvs-uuid", Name: "data-lvs", BaseBdev: "data-lvs"},
+		{UUID: "virtio-disk-uuid", Name: "virtio-disk", BaseBdev: "virtio-disk"},
+		{UUID: "shard-group-uuid", Name: GetShardGroupLvsName("vol"), BaseBdev: GetShardGroupEcBdevName("vol")},
+		// The base bdev was created after the bdevs were listed
+		{UUID: "unknown-uuid", Name: GetShardGroupLvsName("vol2"), BaseBdev: GetShardGroupEcBdevName("vol2")},
+	}
+	c.Assert(buildDiskLvsUUIDMap(bdevList, lvsList), DeepEquals, map[string]bool{
+		"disk-uuid":        true,
+		"data-lvs-uuid":    true,
+		"virtio-disk-uuid": true,
+	})
+}
+
+func (s *TestSuite) TestIsReplicaHeadLvol(c *C) {
+	lvolList := []spdktypes.LvolInfo{
+		{Name: "vol-r-aaaaaaaa", IsDegraded: true},
+		{Name: "vol-r-aaaaaaaa-snap-snap1", IsDegraded: true, IsSnapshot: true},
+		{Name: "vol-r-aaaaaaaa-rebuilding", IsDegraded: true},
+		// A degraded snapshot lvol whose snapshot name looks like a replica name
+		{Name: "vol-r-aaaaaaaa-snap-x-r-bbbbbbbb", IsDegraded: true, IsSnapshot: true},
+		// The same without clones after the lvstore is reloaded
+		{Name: "vol-r-aaaaaaaa-snap-y-r-cccccccc", IsDegraded: true},
+		// The replica of a volume whose name contains the snapshot infix
+		{Name: "vol-r-dddddddd-snap-z-r-eeeeeeee", IsDegraded: true},
+		// Not degraded
+		{Name: "vol-r-ffffffff"},
+		{Name: "vol-r-ffffffff-snap-x-r-iiiiiiii"},
+		// The replica of a volume whose name contains the snapshot infix, and an unrelated lvol in another lvstore
+		{Name: "vol-r-gggggggg-snap-z-r-hhhhhhhh", IsDegraded: true},
+		{Name: "vol-r-gggggggg"},
+	}
+	lvolList[len(lvolList)-1].Lvs.UUID = "another-lvstore"
+	expected := map[string]bool{
+		"vol-r-aaaaaaaa":                   true,
+		"vol-r-dddddddd-snap-z-r-eeeeeeee": true,
+		"vol-r-ffffffff":                   true,
+		"vol-r-gggggggg-snap-z-r-hhhhhhhh": true,
+		"vol-r-gggggggg":                   true,
+	}
+	for idx := range lvolList {
+		c.Assert(isReplicaHeadLvol(&lvolList[idx], lvolList), Equals, expected[lvolList[idx].Name], Commentf("lvol %+v", lvolList[idx]))
+	}
+}
+
+func (s *TestSuite) TestHasDegradedReplicaLvol(c *C) {
+	lvolList := []spdktypes.LvolInfo{
+		{Name: "vol-r-11111111", IsDegraded: true},
+		{Name: "vol-r-22222222-snap-snap1", IsDegraded: true, IsSnapshot: true},
+		{Name: "vol-r-33333333"},
+		{Name: "vol-r-33333333-snap-snap1", IsSnapshot: true},
+		{Name: "vol-r-44444444-copy-r-55555555", IsDegraded: true},
+	}
+
+	// The head is degraded
+	c.Assert(hasDegradedReplicaLvol("vol-r-11111111", lvolList), Equals, true)
+	// Only a degraded snapshot lvol
+	c.Assert(hasDegradedReplicaLvol("vol-r-22222222", lvolList), Equals, true)
+	// The head and the snapshot lvol are not degraded
+	c.Assert(hasDegradedReplicaLvol("vol-r-33333333", lvolList), Equals, false)
+	// The degraded head of another replica has the replica name as the prefix
+	c.Assert(hasDegradedReplicaLvol("vol-r-44444444", lvolList), Equals, false)
+}
+
+func (s *TestSuite) TestGetReplicaNameFromHeadlessSnapshotLvol(c *C) {
+	lvolList := []spdktypes.LvolInfo{
+		{Name: "vol-r-22222222"},
+		{Name: "vol-r-33333333", IsDegraded: true},
+		{Name: "vol-r-44444444"},
+	}
+	lvolList[len(lvolList)-1].Lvs.UUID = "another-lvstore"
+
+	testCases := map[string]string{
+		// A snapshot lvol without the head
+		"vol-r-11111111-snap-snap1": "vol-r-11111111",
+		// The head lvol exists, with or without a bdev
+		"vol-r-22222222-snap-snap1": "",
+		"vol-r-33333333-snap-snap1": "",
+		// The lvol with the head name is in another lvstore
+		"vol-r-44444444-snap-snap1": "vol-r-44444444",
+		// Not a snapshot lvol
+		"vol-r-11111111":            "",
+		"vol-r-11111111-rebuilding": "",
+		"vol-snap-snap1":            "",
+		"-r-11111111-snap-snap1":    "",
+		// The lvol may belong to the replica of the volume vol-r-11111111-snap-vol
+		"vol-r-11111111-snap-vol-r-55555555":            "",
+		"vol-r-11111111-snap-vol-r-55555555-snap-snap1": "",
+		"vol-r-11111111-snap-vol-r-55555555-rebuilding": "",
+		// The lvol is a backing image or a shard
+		"bi-img-r-11111111-snap-img-disk-lvstore": "",
+		"shard-vol-r-11111111-snap-vol-0":         "",
+	}
+	for lvolName, expected := range testCases {
+		c.Assert(getReplicaNameFromHeadlessSnapshotLvol(lvolName, "", lvolList), Equals, expected, Commentf("lvol %s", lvolName))
+	}
+}
+
+func (s *TestSuite) TestDetectReplicasWithoutHeadBdev(c *C) {
+	lvolList := []spdktypes.LvolInfo{
+		{Name: "vol-r-11111111", IsDegraded: true},
+		{Name: "vol-r-22222222-snap-snap1", IsSnapshot: true},
+		{Name: "vol-r-33333333"},
+		{Name: "vol-r-33333333-snap-snap1", IsSnapshot: true},
+		{Name: "vol-r-44444444-snap-snap1", IsSnapshot: true},
+		// The snapshot lvols of a shard group are named by the user
+		{Name: "vol-r-55555555-snap-snap1", IsSnapshot: true},
+		{Name: "vol-r-66666666", IsDegraded: true},
+	}
+	diskLvsUUIDMap := map[string]bool{"disk-uuid": true}
+	for idx := range lvolList {
+		lvolList[idx].Lvs.UUID = "disk-uuid"
+		if idx >= len(lvolList)-2 {
+			lvolList[idx].Lvs.UUID = "shard-group-uuid"
+		}
+	}
+	server := &Server{ctx: context.Background()}
+
+	// The lvols of a disk being created may not be all listed
+	state := &verifyState{
+		replicaMap:         map[string]*Replica{},
+		replicaMapForSync:  map[string]*Replica{},
+		replicaCreatingMap: map[string]struct{}{"vol-r-44444444": {}},
+		isDiskCreating:     true,
+	}
+	server.detectReplicasWithoutHeadBdev(state, lvolList, diskLvsUUIDMap)
+	c.Assert(len(state.replicaMap), Equals, 0)
+	c.Assert(len(state.replicaMapForSync), Equals, 0)
+
+	// The lvols of vol-r-44444444 belong to the ongoing ReplicaCreate
+	state.isDiskCreating = false
+	server.detectReplicasWithoutHeadBdev(state, lvolList, diskLvsUUIDMap)
+	c.Assert(len(state.replicaMap), Equals, 2)
+	c.Assert(len(state.replicaMapForSync), Equals, 2)
+	c.Assert(state.replicaMap["vol-r-11111111"], NotNil)
+	c.Assert(state.replicaMap["vol-r-22222222"], NotNil)
+
+	// The head bdevs show up later. Detect the failed replica again, but keep the one that has been created since then.
+	failedReplica, createdReplica := state.replicaMap["vol-r-11111111"], state.replicaMap["vol-r-22222222"]
+	failedReplica.State = types.InstanceStateError
+	createdReplica.State = types.InstanceStateError
+	createdReplica.detectedWithoutHead = false
+	bdevLvolMap := map[string]*spdktypes.BdevInfo{}
+	for _, name := range []string{failedReplica.Name, createdReplica.Name} {
+		bdevLvolMap[name] = &spdktypes.BdevInfo{
+			BdevInfoBasic:  spdktypes.BdevInfoBasic{Aliases: []string{"disk/" + name}},
+			DriverSpecific: &spdktypes.BdevDriverSpecific{Lvol: &spdktypes.BdevDriverSpecificLvol{}},
+		}
+	}
+	server.addUncachedLvolObjects(state, bdevLvolMap, map[string]string{})
+	c.Assert(state.replicaMap[failedReplica.Name], Not(Equals), failedReplica)
+	c.Assert(state.replicaMap[failedReplica.Name].State, Equals, types.InstanceState(types.InstanceStatePending))
+	c.Assert(state.replicaMapForSync[failedReplica.Name], Equals, state.replicaMap[failedReplica.Name])
+	c.Assert(state.replicaMap[createdReplica.Name], Equals, createdReplica)
+}
+
+func (s *TestSuite) TestNewVerifyStateDetectsDiskCreating(c *C) {
+	ready := NewDisk("disk-a", "uuid-a", "/dev/a", "", 4096)
+	ready.State = DiskStateReady
+	server := &Server{diskMap: map[string]*Disk{"disk-a": ready}}
+
+	server.Lock()
+	state := server.newVerifyState()
+	server.Unlock()
+	c.Assert(state.isDiskCreating, Equals, false)
+
+	server.diskMap["disk-b"] = NewDisk("disk-b", "uuid-b", "/dev/b", "", 4096)
+
+	server.Lock()
+	state = server.newVerifyState()
+	server.Unlock()
+	c.Assert(state.isDiskCreating, Equals, true)
+}
+
 // warningRecorder records the messages of the logrus warnings.
 type warningRecorder struct {
 	messages []string
