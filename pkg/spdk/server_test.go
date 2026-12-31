@@ -156,7 +156,20 @@ func (s *TestSuite) TestAddUncachedLvolObjects(c *C) {
 		replicaName:   newLvolBdev(replicaName),
 		shardLvolName: newLvolBdev(shardLvolName),
 	}
+	// A snapshot lvol without clones is not reported as a snapshot after the lvstore is reloaded. Its snapshot name
+	// looks like a replica name.
+	snapLvolName := GetReplicaSnapshotLvolName(replicaName, "snap1")
+	childlessSnapLvolName := GetReplicaSnapshotLvolName(replicaName, "snap2-r-12345678")
+	bdevLvolMap[snapLvolName] = newLvolBdev(snapLvolName)
+	bdevLvolMap[snapLvolName].DriverSpecific.Lvol.Snapshot = true
+	bdevLvolMap[childlessSnapLvolName] = newLvolBdev(childlessSnapLvolName)
 	lvsUUIDNameMap := map[string]string{lvsUUID: lvsName}
+	lvolList := []spdktypes.LvolInfo{}
+	for lvolName := range bdevLvolMap {
+		lvol := spdktypes.LvolInfo{Name: lvolName}
+		lvol.Lvs.UUID = lvsUUID
+		lvolList = append(lvolList, lvol)
+	}
 
 	server := &Server{
 		ctx:      context.Background(),
@@ -175,19 +188,81 @@ func (s *TestSuite) TestAddUncachedLvolObjects(c *C) {
 		backingImageMap:   map[string]*BackingImage{},
 	}
 
-	server.addUncachedLvolObjects(state, bdevLvolMap, lvsUUIDNameMap)
+	server.addUncachedLvolObjects(state, bdevLvolMap, lvsUUIDNameMap, lvolList)
 
 	replica := state.replicaMap[replicaName]
 	c.Assert(replica, NotNil, Commentf("replica %q was not created; replicaMap = %v", replicaName, state.replicaMap))
 	c.Assert(replica.ipFamily, Equals, serverFamily, Commentf("unexpected rebuilt replica family"))
 	c.Assert(state.replicaMapForSync[replicaName] == replica, Equals, true,
 		Commentf("replica %q is not in replicaMapForSync", replicaName))
+	c.Assert(len(state.replicaMap), Equals, 1, Commentf("unexpected replicas in replicaMap = %v", state.replicaMap))
 
 	shard := state.shardMap[shardName]
 	c.Assert(shard, NotNil, Commentf("shard %q was not created; shardMap = %v", shardName, state.shardMap))
 	c.Assert(shard.ipFamily, Equals, serverFamily, Commentf("unexpected rebuilt shard family"))
 	c.Assert(state.shardMapForSync[shardName] == shard, Equals, true,
 		Commentf("shard %q is not in shardMapForSync", shardName))
+}
+
+func (s *TestSuite) TestIsReplicaSnapshotBdevLvol(c *C) {
+	newLvolBdev := func(lvsUUID string) *spdktypes.BdevInfo {
+		return &spdktypes.BdevInfo{
+			DriverSpecific: &spdktypes.BdevDriverSpecific{
+				Lvol: &spdktypes.BdevDriverSpecificLvol{LvolStoreUUID: lvsUUID},
+			},
+		}
+	}
+	replicaMap := map[string]*Replica{
+		// A replica without the head bdev, e.g. during a snapshot revert
+		"vol-r-11111111": {LvsUUID: "disk-uuid"},
+		// A replica in another lvstore
+		"vol-r-66666666": {LvsUUID: "other-disk-uuid"},
+		// A replica that does not know its lvstore UUID yet
+		"vol-r-77777777": {},
+	}
+	newLvol := func(name, lvsUUID string, isDegraded bool) spdktypes.LvolInfo {
+		lvol := spdktypes.LvolInfo{Name: name, IsDegraded: isDegraded}
+		lvol.Lvs.UUID = lvsUUID
+		return lvol
+	}
+	lvolList := []spdktypes.LvolInfo{
+		newLvol("vol-r-22222222", "disk-uuid", false),
+		// The head of the replica is in another lvstore
+		newLvol("vol-r-33333333", "other-disk-uuid", false),
+		// A degraded head, e.g. the one left by an interrupted rebuilding, has no bdev
+		newLvol("vol-r-55555555", "disk-uuid", true),
+	}
+
+	testCases := []struct {
+		lvolName       string
+		isDiskCreating bool
+		expected       bool
+	}{
+		// A snapshot lvol of a replica that has a record
+		{"vol-r-11111111-snap-snap2-r-12345678", false, true},
+		{"vol-r-77777777-snap-snap2-r-12345678", false, true},
+		// The replica that has a record is in another lvstore, so the lvol is the replica head of another volume
+		{"vol-r-66666666-snap-snap2-r-12345678", false, false},
+		// A snapshot lvol of a replica that has a head lvol
+		{"vol-r-22222222-snap-snap2-r-12345678", false, true},
+		{"vol-r-55555555-snap-snap2-r-12345678", false, true},
+		// The replica has neither a record nor a head lvol in the lvstore
+		{"vol-r-33333333-snap-snap2-r-12345678", false, false},
+		{"vol-r-44444444-snap-snap2-r-12345678", false, false},
+		// A replica head
+		{"vol-r-11111111", false, false},
+		{"vol-r-44444444", false, false},
+		{"vol-snap-b-r-12345678", false, false},
+		// The replica head may not be listed yet while a disk is being created
+		{"vol-r-44444444-snap-snap2-r-12345678", true, true},
+		{"vol-r-44444444", true, false},
+		{"vol-snap-b-r-12345678", true, false},
+	}
+	for _, tc := range testCases {
+		state := &verifyState{replicaMap: replicaMap, isDiskCreating: tc.isDiskCreating}
+		result := isReplicaSnapshotBdevLvol(tc.lvolName, newLvolBdev("disk-uuid"), state, lvolList)
+		c.Assert(result, Equals, tc.expected, Commentf("lvol %s, isDiskCreating %v", tc.lvolName, tc.isDiskCreating))
+	}
 }
 
 func (s *TestSuite) TestIsOrphanRebuildingLvol(c *C) {
@@ -391,7 +466,7 @@ func (s *TestSuite) TestDetectReplicasWithoutHeadBdev(c *C) {
 			DriverSpecific: &spdktypes.BdevDriverSpecific{Lvol: &spdktypes.BdevDriverSpecificLvol{}},
 		}
 	}
-	server.addUncachedLvolObjects(state, bdevLvolMap, map[string]string{})
+	server.addUncachedLvolObjects(state, bdevLvolMap, map[string]string{}, nil)
 	c.Assert(state.replicaMap[failedReplica.Name], Not(Equals), failedReplica)
 	c.Assert(state.replicaMap[failedReplica.Name].State, Equals, types.InstanceState(types.InstanceStatePending))
 	c.Assert(state.replicaMapForSync[failedReplica.Name], Equals, state.replicaMap[failedReplica.Name])
@@ -585,7 +660,7 @@ func verifyWithLvol(server *Server, state *verifyState, lvolName string) (applie
 			},
 		},
 	}
-	server.addUncachedLvolObjects(state, bdevLvolMap, map[string]string{createRaceLvsUUID: createRaceLvsName})
+	server.addUncachedLvolObjects(state, bdevLvolMap, map[string]string{createRaceLvsUUID: createRaceLvsName}, nil)
 	return server.applyVerifiedState(state)
 }
 

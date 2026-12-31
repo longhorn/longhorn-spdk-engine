@@ -493,9 +493,10 @@ func (sg *ShardGroup) refreshECSnapshotMapNoLock(spdkClient *spdkclient.Client) 
 			continue
 		}
 
-		if bdev.DriverSpecific.Lvol.Snapshot {
-			newSnapshotMap[lvolName] = svcLvol
-		}
+		// Every lvol of the lvstore other than the head is a snapshot. Do not check the snapshot flag, since SPDK does
+		// not report a snapshot without clones, e.g. the one left by a snapshot revert, as a snapshot after the lvstore
+		// is reloaded.
+		newSnapshotMap[lvolName] = svcLvol
 	}
 
 	if newHead == nil {

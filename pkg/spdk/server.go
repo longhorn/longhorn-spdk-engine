@@ -590,6 +590,33 @@ func isReplicaHeadLvol(lvol *spdktypes.LvolInfo, lvolList []spdktypes.LvolInfo) 
 	return true
 }
 
+// isReplicaSnapshotBdevLvol checks if the lvol is a snapshot lvol <replica>-snap-<snapshot> of a replica that has a
+// record or a head lvol. The head is looked up in lvolList, since a degraded head has no bdev. The snapshot flag cannot
+// tell it. SPDK sets the flag from the clones it finds when loading the lvstore, so a snapshot without clones, e.g. the
+// one left by a snapshot revert, loses the flag after the lvstore is reloaded.
+func isReplicaSnapshotBdevLvol(lvolName string, bdevLvol *spdktypes.BdevInfo, state *verifyState, lvolList []spdktypes.LvolInfo) bool {
+	// While a disk is being created, the lvols of its lvstore are opened one by one, so the replica head may not be
+	// listed yet. Tell the lvol by its name only, and check it again after the disk is ready.
+	if state.isDiskCreating {
+		isSnapshotLvol, _ := regexp.MatchString("-r-[a-zA-Z0-9]{8}-snap-", lvolName)
+		return isSnapshotLvol
+	}
+	// A replica in another lvstore is not the owner. The lvol may be the replica head of a volume whose name contains
+	// the name of that replica.
+	lvsUUID := bdevLvol.DriverSpecific.Lvol.LvolStoreUUID
+	for replicaName, r := range state.replicaMap {
+		if IsReplicaSnapshotLvol(replicaName, lvolName) && r.isInLvstore(lvsUUID) {
+			return true
+		}
+	}
+	for idx := range lvolList {
+		if lvolList[idx].Lvs.UUID == lvsUUID && IsReplicaSnapshotLvol(lvolList[idx].Name, lvolName) {
+			return true
+		}
+	}
+	return false
+}
+
 // hasDegradedReplicaLvol checks if the replica has a degraded head or snapshot lvol, which has no bdev.
 func hasDegradedReplicaLvol(replicaName string, lvolList []spdktypes.LvolInfo) bool {
 	for idx := range lvolList {
@@ -689,13 +716,14 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 	lvsUUIDNameMap := buildLvsUUIDNameMap(lvsList)
 	diskLvsUUIDMap := buildDiskLvsUUIDMap(bdevList, lvsList)
 
-	s.addUncachedLvolObjects(state, bdevLvolMap, lvsUUIDNameMap)
-
 	// The degraded lvols have no bdev. List all the lvols to find them.
 	lvolList, err := state.spdkClient.BdevLvolGetLvols("", "")
 	if err != nil {
 		return err
 	}
+
+	s.addUncachedLvolObjects(state, bdevLvolMap, lvsUUIDNameMap, lvolList)
+
 	s.detectReplicasWithoutHeadBdev(state, lvolList, diskLvsUUIDMap)
 
 	cleanupOrphanRebuildingLvols(state, bdevLvolMap, diskLvsUUIDMap)
@@ -736,7 +764,7 @@ func (s *Server) rebuildCachedLvolObjects(state *verifyState) error {
 // addUncachedLvolObjects adds cache records for the replica, shard, and backing
 // image lvols in bdevLvolMap that state does not have yet. Only the backing
 // image records use state.spdkClient.
-func (s *Server) addUncachedLvolObjects(state *verifyState, bdevLvolMap map[string]*spdktypes.BdevInfo, lvsUUIDNameMap map[string]string) {
+func (s *Server) addUncachedLvolObjects(state *verifyState, bdevLvolMap map[string]*spdktypes.BdevInfo, lvsUUIDNameMap map[string]string, lvolList []spdktypes.LvolInfo) {
 	// Detect if the lvol bdev is an uncached replica or backing image.
 	for lvolName, bdevLvol := range bdevLvolMap {
 		if bdevLvol.DriverSpecific.Lvol.Snapshot && !types.IsBackingImageSnapLvolName(lvolName) {
@@ -816,6 +844,10 @@ func (s *Server) addUncachedLvolObjects(state *verifyState, bdevLvolMap map[stri
 			state.backingImageForSync[lvolName] = backingImage
 			state.backingImageMap[lvolName] = backingImage
 		} else if IsProbablyReplicaName(lvolName) {
+			// A snapshot lvol, whose snapshot name may look like a replica name, is not a replica head.
+			if isReplicaSnapshotBdevLvol(lvolName, bdevLvol, state, lvolList) {
+				continue
+			}
 			lvsUUID := bdevLvol.DriverSpecific.Lvol.LvolStoreUUID
 			specSize := bdevLvol.NumBlocks * uint64(bdevLvol.BlockSize)
 			actualSize := bdevLvol.DriverSpecific.Lvol.NumAllocatedClusters * uint64(defaultClusterSize)
