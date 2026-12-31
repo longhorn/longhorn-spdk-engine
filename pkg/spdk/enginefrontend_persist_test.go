@@ -7,8 +7,11 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/longhorn/go-spdk-helper/pkg/initiator"
+
 	helpertypes "github.com/longhorn/go-spdk-helper/pkg/types"
 
+	"github.com/longhorn/longhorn-spdk-engine/pkg/client"
 	lhtypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
 
 	. "gopkg.in/check.v1"
@@ -460,6 +463,7 @@ func (s *TestSuite) TestRecoverFromHostBlockdevReconnectsPersistedTarget(c *C) {
 		return nil
 	}
 	ef.loadInitiatorEndpointFn = func(dmDeviceIsBusy bool) error { return nil }
+	ef.isDmDeviceSuspendedFn = func(i *initiator.Initiator) (bool, error) { return false, nil }
 
 	err := ef.RecoverFromHost(nil)
 	c.Assert(err, IsNil)
@@ -561,6 +565,7 @@ func (s *TestSuite) TestRecoverFromHostBlockdevUsesPersistedTargetForControllerS
 	}
 	ef.checkTargetReachableFn = func(address string) error { return nil }
 	ef.loadInitiatorEndpointFn = func(dmDeviceIsBusy bool) error { return nil }
+	ef.isDmDeviceSuspendedFn = func(i *initiator.Initiator) (bool, error) { return false, nil }
 
 	err := ef.RecoverFromHost(nil)
 	c.Assert(err, IsNil)
@@ -617,6 +622,7 @@ func (s *TestSuite) TestRecoverFromHostBlockdevStalePersistedTargetFallsBackToAn
 	}
 	ef.checkTargetReachableFn = func(address string) error { return nil }
 	ef.loadInitiatorEndpointFn = func(dmDeviceIsBusy bool) error { return nil }
+	ef.isDmDeviceSuspendedFn = func(i *initiator.Initiator) (bool, error) { return false, nil }
 
 	err := ef.RecoverFromHost(nil)
 	c.Assert(err, IsNil)
@@ -712,4 +718,46 @@ func (s *TestSuite) TestLoadRecordsSkipsDirWithoutRecordFile(c *C) {
 	// The empty directory should still exist (it's not corrupted, just missing).
 	_, statErr := os.Stat(emptyDir)
 	c.Assert(statErr, IsNil)
+}
+
+func (s *TestSuite) TestRegisterEngineFrontendRecordsBeforeRecovery(c *C) {
+	tmpDir := c.MkDir()
+
+	ef := NewEngineFrontend("ef-reg", "engine-reg", "vol-reg",
+		lhtypes.FrontendSPDKTCPNvmf, 1048576, 0, 0, make(chan interface{}, 1), nil)
+	c.Assert(saveEngineFrontendRecord(tmpDir, ef), IsNil)
+
+	srv := &Server{
+		metadataDir:       tmpDir,
+		engineFrontendMap: map[string]*EngineFrontend{},
+		updateChs:         map[lhtypes.InstanceType]chan interface{}{lhtypes.InstanceTypeEngineFrontend: make(chan interface{}, 1)},
+	}
+
+	records, recoveryEfs := srv.registerEngineFrontendRecords()
+	c.Assert(records, HasLen, 1)
+	c.Assert(recoveryEfs["ef-reg"], NotNil)
+
+	registered := srv.engineFrontendMap["ef-reg"]
+	c.Assert(registered, Equals, recoveryEfs["ef-reg"])
+	c.Assert(registered.Get().State, Equals, string(lhtypes.InstanceStatePending))
+}
+
+func (s *TestSuite) TestSnapshotCreateRejectedBeforeRecovery(c *C) {
+	engineCalled := false
+	newServiceClient := func(address string) (*client.SPDKClient, error) {
+		engineCalled = true
+		return nil, fmt.Errorf("unexpected call to the engine at %s", address)
+	}
+	ef := NewEngineFrontend("ef-pending", "engine-p", "vol-p",
+		lhtypes.FrontendSPDKTCPBlockdev, 1048576, 0, 0, make(chan interface{}, 1), newServiceClient)
+	ef.EngineIP = "10.0.0.9"
+
+	_, err := ef.SnapshotCreate("snap")
+	c.Assert(err, ErrorMatches, ".*no endpoint.*")
+
+	ef.State = lhtypes.InstanceStateError
+	_, err = ef.SnapshotCreate("snap")
+	c.Assert(err, ErrorMatches, ".*no endpoint.*")
+
+	c.Assert(engineCalled, Equals, false)
 }

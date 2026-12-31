@@ -113,7 +113,7 @@ github.com/longhorn/backupstore
 github.com/longhorn/backupstore/logging
 github.com/longhorn/backupstore/types
 github.com/longhorn/backupstore/util
-# github.com/longhorn/go-common-libs v0.0.0-20261114062950-d3ec8b4403d1
+# github.com/longhorn/go-common-libs v0.0.0-20261114062950-d3ec8b4403d1 => github.com/hookak/go-common-libs v0.0.0-20261231073724-27e5e2efee9f
 ## explicit; go 1.26.0
 github.com/longhorn/go-common-libs/backup
 github.com/longhorn/go-common-libs/bitmap
@@ -127,7 +127,7 @@ github.com/longhorn/go-common-libs/sync
 github.com/longhorn/go-common-libs/sys
 github.com/longhorn/go-common-libs/types
 github.com/longhorn/go-common-libs/utils
-# github.com/longhorn/go-spdk-helper v0.16.1-0.20261229100005-c50e3d28a570
+# github.com/longhorn/go-spdk-helper v0.16.1-0.20261229100005-c50e3d28a570 => github.com/hookak/go-spdk-helper v0.0.0-20261231075226-d985b1924fa0
 ## explicit; go 1.26.0
 github.com/longhorn/go-spdk-helper/pkg/initiator
 github.com/longhorn/go-spdk-helper/pkg/jsonrpc
@@ -260,10 +260,10 @@ golang.org/x/text/secure/bidirule
 golang.org/x/text/transform
 golang.org/x/text/unicode/bidi
 golang.org/x/text/unicode/norm
-# google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1
-## explicit; go 1.25.0
+# google.golang.org/genproto/googleapis/rpc v0.0.0-20260921155816-b14227669459
+## explicit; go 1.26.0
 google.golang.org/genproto/googleapis/rpc/status
-# google.golang.org/grpc v1.85.0
+# google.golang.org/grpc v1.86.0
 ## explicit; go 1.26.0
 google.golang.org/grpc
 google.golang.org/grpc/attributes
@@ -421,3 +421,5 @@ k8s.io/utils/net
 ## explicit; go 1.23
 sigs.k8s.io/json
 sigs.k8s.io/json/internal/golang/encoding/json
+# github.com/longhorn/go-common-libs => github.com/hookak/go-common-libs v0.0.0-20261231073724-27e5e2efee9f
+# github.com/longhorn/go-spdk-helper => github.com/hookak/go-spdk-helper v0.0.0-20261231075226-d985b1924fa0
