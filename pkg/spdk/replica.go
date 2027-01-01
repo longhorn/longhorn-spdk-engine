@@ -408,13 +408,6 @@ func (r *Replica) isErrorDueToMissingHead() bool {
 	return r.State == types.InstanceStateError && r.detectedWithoutHead
 }
 
-// isInLvstore checks if the replica is in the lvstore. A replica that does not know its lvstore UUID yet may be in it.
-func (r *Replica) isInLvstore(lvsUUID string) bool {
-	r.RLock()
-	defer r.RUnlock()
-	return r.LvsUUID == "" || r.LvsUUID == lvsUUID
-}
-
 func (r *Replica) replicaLvolFilter(bdev *spdktypes.BdevInfo) bool {
 	if bdev == nil || len(bdev.Aliases) < 1 || bdev.DriverSpecific.Lvol == nil {
 		return false
